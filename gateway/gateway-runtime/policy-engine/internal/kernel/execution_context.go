@@ -1085,8 +1085,7 @@ func (ec *PolicyExecutionContext) processRequestHeaders(
 	}
 	// The ctx is deliberately dropped: the callee takes none, and the span ends
 	// with this call rather than containing later work.
-	_, span := ec.server.tracer.Start(ctx, constants.SpanTranslateActions,
-		trace.WithSpanKind(trace.SpanKindInternal))
+	_, span := ec.server.startInternalSpan(ctx, constants.SpanTranslateActions)
 	defer span.End()
 	return TranslateRequestHeaderActions(execResult, ec.policyChain, ec)
 }
@@ -1193,8 +1192,7 @@ func (ec *PolicyExecutionContext) processRequestBodyForEmptyRequest(
 	if f, isFault := faultFromRequestBody(bodyResult); isFault {
 		ec.handleFault(ctx, f)
 	}
-	_, span := ec.server.tracer.Start(ctx, constants.SpanTranslateActions,
-		trace.WithSpanKind(trace.SpanKindInternal))
+	_, span := ec.server.startInternalSpan(ctx, constants.SpanTranslateActions)
 	defer span.End()
 	return TranslateRequestHeaderActionsWithBodyMerge(headerResult, bodyResult, ec)
 }
@@ -1573,8 +1571,7 @@ func (ec *PolicyExecutionContext) processResponseHeaders(
 		// response through untouched rather than dereferencing a nil chain.
 		return ec.noChainPassThroughResponseHeaders(), nil
 	}
-	_, buildSpan := ec.server.tracer.Start(ctx, constants.SpanBuildResponseContext,
-		trace.WithSpanKind(trace.SpanKindInternal))
+	_, buildSpan := ec.server.startInternalSpan(ctx, constants.SpanBuildResponseContext)
 	ec.buildResponseContexts(headers)
 	buildSpan.End()
 
@@ -1651,8 +1648,7 @@ func (ec *PolicyExecutionContext) processResponseHeaders(
 	if f, isFault := faultFromResponseHeaders(execResult); isFault {
 		ec.handleFault(ctx, f)
 	}
-	_, translateSpan := ec.server.tracer.Start(ctx, constants.SpanTranslateActions,
-		trace.WithSpanKind(trace.SpanKindInternal))
+	_, translateSpan := ec.server.startInternalSpan(ctx, constants.SpanTranslateActions)
 	resp, err := TranslateResponseHeaderActions(execResult, ec)
 	translateSpan.End()
 	if err != nil {
