@@ -168,9 +168,8 @@ func (c *ChainExecutor) ExecuteRequestHeaderPolicies(
 			noteUpstreamRedirect(ctx, mod.UpstreamName)
 		}
 
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, nil)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		if span.IsRecording() {
 			span.SetAttributes(attribute.Int64(constants.AttrPolicyExecutionTimeNS, executionTime.Nanoseconds()))
@@ -313,9 +312,8 @@ func (c *ChainExecutor) ExecuteRequestPolicies(ctx context.Context, policyList [
 		executionTime := time.Since(policyStartTime)
 
 		// Record policy execution metrics
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, nil)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		// Add execution time attribute
 		if span.IsRecording() {
@@ -479,9 +477,8 @@ func (c *ChainExecutor) ExecuteResponseHeaderPolicies(
 			}
 		}
 
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, nil)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		if span.IsRecording() {
 			span.SetAttributes(attribute.Int64(constants.AttrPolicyExecutionTimeNS, executionTime.Nanoseconds()))
@@ -625,9 +622,8 @@ func (c *ChainExecutor) ExecuteResponsePolicies(ctx context.Context, policyList 
 		executionTime := time.Since(policyStartTime)
 
 		// Record policy execution metrics
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, nil)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		// Add execution time attribute
 		if span.IsRecording() {
@@ -781,9 +777,8 @@ func (c *ChainExecutor) ExecuteStreamingRequestPolicies(
 		}
 		executionTime := time.Since(policyStartTime)
 
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, &ps.decision)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		ps.addExecutionTime(executionTime)
 
@@ -928,9 +923,8 @@ func (c *ChainExecutor) ExecuteStreamingResponsePolicies(
 		}
 		executionTime := time.Since(policyStartTime)
 
-		metrics.PolicyExecutionsTotal.WithLabelValues(spec.Name, spec.Version, api, route, executionStatus(action)).Inc()
+		recordPolicyExecutionMetrics(spec.Name, spec.Version, api, route, action, executionTime)
 		recordPolicyDecision(span, action, &ps.decision)
-		metrics.PolicyDurationSeconds.WithLabelValues(spec.Name, spec.Version, api, route).Observe(executionTime.Seconds())
 
 		ps.addExecutionTime(executionTime)
 
@@ -1250,6 +1244,14 @@ type CELEvaluator interface {
 // "short_circuited" for any other immediate response, and "executed"
 // otherwise. Streaming actions can never short-circuit, so they always
 // report "executed".
+func recordPolicyExecutionMetrics(name, version, api, route string, action any, duration time.Duration) {
+	if !metrics.IsEnabled() {
+		return
+	}
+	metrics.PolicyExecutionsTotal.WithLabelValues(name, version, api, route, executionStatus(action)).Inc()
+	metrics.PolicyDurationSeconds.WithLabelValues(name, version, api, route).Observe(duration.Seconds())
+}
+
 func executionStatus(action any) string {
 	resp, ok := action.(policy.ImmediateResponse)
 	if !ok {
