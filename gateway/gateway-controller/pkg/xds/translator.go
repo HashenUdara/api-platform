@@ -2373,6 +2373,12 @@ func (t *Translator) createCluster(
 	return c, nil
 }
 
+// defaultPolicyEngineMaxConcurrentStreams caps concurrent ext_proc streams per
+// upstream HTTP/2 connection so Envoy shards high-concurrency traffic across
+// multiple UDS/TCP connections instead of serializing hundreds of streams on
+// one grpc-go transport mutex and loopyWriter goroutine.
+const defaultPolicyEngineMaxConcurrentStreams uint32 = 32
+
 // createPolicyEngineCluster creates an Envoy cluster for the policy engine ext_proc service
 func (t *Translator) createPolicyEngineCluster() *cluster.Cluster {
 	policyEngine := t.routerConfig.PolicyEngine
@@ -2435,8 +2441,11 @@ func (t *Translator) createPolicyEngineCluster() *cluster.Cluster {
 			ClusterName: constants.PolicyEngineClusterName,
 			Endpoints:   []*endpoint.LocalityLbEndpoints{localityLbEndpoints},
 		},
-		// Enable HTTP/2 for gRPC
-		Http2ProtocolOptions: &core.Http2ProtocolOptions{},
+		// Enable HTTP/2 for gRPC and shard concurrent ext_proc streams across
+		// multiple upstream connections under high concurrency.
+		Http2ProtocolOptions: &core.Http2ProtocolOptions{
+			MaxConcurrentStreams: wrapperspb.UInt32(defaultPolicyEngineMaxConcurrentStreams),
+		},
 	}
 
 	// Add TLS transport socket if TLS is enabled

@@ -1965,6 +1965,9 @@ func TestTranslator_CreatePolicyEngineCluster_UDS(t *testing.T) {
 		pipe := addr.GetPipe()
 		assert.NotNil(t, pipe, "Expected Pipe address for UDS mode")
 		assert.Equal(t, constants.DefaultPolicyEngineSocketPath, pipe.Path)
+		require.NotNil(t, c.GetHttp2ProtocolOptions())
+		require.NotNil(t, c.GetHttp2ProtocolOptions().GetMaxConcurrentStreams())
+		assert.Equal(t, defaultPolicyEngineMaxConcurrentStreams, c.GetHttp2ProtocolOptions().GetMaxConcurrentStreams().GetValue())
 	})
 
 	t.Run("TCP mode with host:port", func(t *testing.T) {
@@ -1995,6 +1998,9 @@ func TestTranslator_CreatePolicyEngineCluster_UDS(t *testing.T) {
 		assert.NotNil(t, socketAddr, "Expected SocketAddress for TCP mode")
 		assert.Equal(t, "policy-engine", socketAddr.Address)
 		assert.Equal(t, uint32(9001), socketAddr.GetPortValue())
+		require.NotNil(t, c.GetHttp2ProtocolOptions())
+		require.NotNil(t, c.GetHttp2ProtocolOptions().GetMaxConcurrentStreams())
+		assert.Equal(t, defaultPolicyEngineMaxConcurrentStreams, c.GetHttp2ProtocolOptions().GetMaxConcurrentStreams().GetValue())
 	})
 }
 
