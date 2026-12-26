@@ -243,6 +243,9 @@ type AnalyticsPolicy struct {
 	// synchronization to read them.
 	requestBodyMode  policy.BodyProcessingMode
 	responseBodyMode policy.BodyProcessingMode
+	// genericMetadataDisabled is inverted so a zero-value AnalyticsPolicy keeps
+	// the default (enabled) behavior matching getGenericMetadataFlag(nil).
+	genericMetadataDisabled bool
 	// responseHeaderOptional is true only for REST routes where neither response headers
 	// nor response body capture is enabled. When true, the kernel may skip Envoy's
 	// response_headers round-trip if no other policy in the chain needs it, invoking
@@ -462,9 +465,10 @@ func GetPolicy(
 ) (policy.Policy, error) {
 	reqMode, respMode := computeBodyModes(params)
 	return &AnalyticsPolicy{
-		requestBodyMode:        reqMode,
-		responseBodyMode:       respMode,
-		responseHeaderOptional: computeResponseHeaderOptional(params),
+		requestBodyMode:         reqMode,
+		responseBodyMode:        respMode,
+		genericMetadataDisabled: !getGenericMetadataFlag(params),
+		responseHeaderOptional:  computeResponseHeaderOptional(params),
 	}, nil
 }
 
@@ -506,7 +510,7 @@ func (a *AnalyticsPolicy) CollectPostRequestAnalytics(shared *policy.SharedConte
 		return nil
 	}
 	analyticsMetadata := make(map[string]any)
-	populateSharedContextAnalytics(analyticsMetadata, shared)
+	populateSharedContextAnalytics(analyticsMetadata, shared, !a.genericMetadataDisabled)
 	if len(analyticsMetadata) == 0 {
 		return nil
 	}
@@ -793,7 +797,7 @@ func populateGenericMetadata(analyticsMetadata map[string]any, sharedMetadata ma
 // SharedContext (auth context, subscription fields, generic Metadata, and model facts).
 // Shared by OnResponseHeaders and CollectPostRequestAnalytics so the skipped and
 // non-skipped paths cannot drift.
-func populateSharedContextAnalytics(analyticsMetadata map[string]any, shared *policy.SharedContext) {
+func populateSharedContextAnalytics(analyticsMetadata map[string]any, shared *policy.SharedContext, includeGenericMetadata bool) {
 	if shared == nil {
 		return
 	}
@@ -815,7 +819,9 @@ func populateSharedContextAnalytics(analyticsMetadata map[string]any, shared *po
 		}
 	}
 
-	populateGenericMetadata(analyticsMetadata, shared.Metadata)
+	if includeGenericMetadata {
+		populateGenericMetadata(analyticsMetadata, shared.Metadata)
+	}
 
 	// The model gateway's facts, on the one route that records them. See model_facts.go.
 	populateModelAnalyticsMetadata(analyticsMetadata, shared.Metadata)
@@ -828,7 +834,7 @@ func (a *AnalyticsPolicy) OnResponseHeaders(_ context.Context, respCtx *policy.R
 	slog.Debug("Analytics system policy: OnResponseHeaders called")
 	analyticsMetadata := make(map[string]any)
 
-	populateSharedContextAnalytics(analyticsMetadata, respCtx.SharedContext)
+	populateSharedContextAnalytics(analyticsMetadata, respCtx.SharedContext, getGenericMetadataFlag(params))
 
 	// Capture the response content type for all API kinds. The Envoy access log does
 	// not carry response headers (no additional_response_headers_to_log is configured,
@@ -2780,6 +2786,22 @@ func getHeaderFlags(params map[string]interface{}) (sendRequestHeaders, sendResp
 		sendResponseHeaders = parseBoolLike(raw)
 	}
 	return sendRequestHeaders, sendResponseHeaders
+}
+
+// getGenericMetadataFlag reports whether SharedContext.Metadata should be
+// JSON-encoded into GenericMetadataKey ("x-wso2-metadata") for the traffic
+// logging publisher's $ctx:metadata['<key>'] surface. Defaults to true when
+// the parameter is absent so callers that construct AnalyticsPolicy directly
+// (including unit tests and older controllers) preserve existing behavior.
+func getGenericMetadataFlag(params map[string]interface{}) bool {
+	if params == nil {
+		return true
+	}
+	raw, ok := params["generic_metadata"]
+	if !ok {
+		return true
+	}
+	return parseBoolLike(raw)
 }
 
 // flattenHeaders renders all headers as a flat map[string]string ({"name": "v1, v2"}),
