@@ -61,7 +61,7 @@ local function compute_upstream_path(handle, target_path, api_context, upstream_
   api_context = api_context or ""
   upstream_base_path = upstream_base_path or ""
 
-  handle:logInfo("compute_upstream_path: target_path=" .. tostring(target_path) .. 
+  handle:logDebug("compute_upstream_path: target_path=" .. tostring(target_path) .. 
     " api_context=" .. tostring(api_context) .. 
     " upstream_base_path=" .. tostring(upstream_base_path))
 
@@ -70,18 +70,18 @@ local function compute_upstream_path(handle, target_path, api_context, upstream_
   if api_context ~= "" and api_context ~= "/" then
     -- Check if target_path starts with api_context
     local prefix = string.sub(target_path, 1, #api_context)
-    handle:logInfo("compute_upstream_path: checking prefix=" .. tostring(prefix))
+    handle:logDebug("compute_upstream_path: checking prefix=" .. tostring(prefix))
     if prefix == api_context then
       relative_path = string.sub(target_path, #api_context + 1)
       if relative_path == "" then
         relative_path = "/"
       end
-      handle:logInfo("compute_upstream_path: stripped to relative_path=" .. tostring(relative_path))
+      handle:logDebug("compute_upstream_path: stripped to relative_path=" .. tostring(relative_path))
     else
-      handle:logInfo("compute_upstream_path: prefix mismatch, not stripping")
+      handle:logDebug("compute_upstream_path: prefix mismatch, not stripping")
     end
   else
-    handle:logInfo("compute_upstream_path: api_context empty or /, not stripping")
+    handle:logDebug("compute_upstream_path: api_context empty or /, not stripping")
   end
 
   -- Prepend upstream base path
@@ -142,14 +142,14 @@ function envoy_on_request(handle)
       end
     end
 
-    handle:logInfo("path_rewrite: target_path=" .. tostring(target_path) ..
+    handle:logDebug("path_rewrite: target_path=" .. tostring(target_path) ..
       " api_context=" .. tostring(api_context) ..
       " upstream_base_path=" .. tostring(upstream_base_path))
 
     -- Compute the final upstream path
     local final_path = compute_upstream_path(handle, target_path, api_context, upstream_base_path)
     if final_path ~= nil then
-      handle:logInfo("path_rewrite: final_path=" .. tostring(final_path))
+      handle:logDebug("path_rewrite: final_path=" .. tostring(final_path))
       handle:headers():replace(":path", final_path)
     end
   end
@@ -157,7 +157,7 @@ function envoy_on_request(handle)
   -- Handle host/authority rewriting
   local target_host = resolve_target_host(extproc_metadata)
   if target_host ~= nil and type(target_host) == "string" and target_host ~= "" then
-    handle:logInfo("host_rewrite: target_host=" .. tostring(target_host))
+    handle:logDebug("host_rewrite: target_host=" .. tostring(target_host))
     -- Replace both :authority (HTTP/2) and Host (HTTP/1) for compatibility
     handle:headers():replace(":authority", target_host)
     handle:headers():replace("host", target_host)
