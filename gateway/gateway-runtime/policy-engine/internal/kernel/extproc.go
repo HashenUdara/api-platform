@@ -383,6 +383,7 @@ func (s *ExternalProcessorServer) Process(stream extprocv3.ExternalProcessor_Pro
 	defer func() {
 		if execCtx != nil {
 			s.completeCorrelationEntry(execCtx)
+			execCtx.release()
 		}
 	}()
 	defer func() {

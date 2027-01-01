@@ -142,10 +142,12 @@ func TestDownstreamSnapshot_SurvivesRequestHeaderMutation(t *testing.T) {
 	), RouteMetadata{})
 
 	// Simulate a later header-phase policy: overwrite authorization, remove x-legacy.
-	applyRequestHeaderMutations(ec.requestHeaderCtx.Headers, setRequestHeaderResult(
+	mutated := applyRequestHeaderMutationsCOW(ec.requestHeaderCtx.Headers, ec.downstreamHeaders, setRequestHeaderResult(
 		map[string]string{"authorization": "Bearer mutated"},
 		[]string{"x-legacy"},
 	))
+	ec.requestHeaderCtx.Headers = mutated
+	ec.requestBodyCtx.Headers = mutated
 
 	// Mutable view reflects the mutation (what a header-phase policy left behind).
 	assert.Equal(t, []string{"Bearer mutated"}, ec.requestBodyCtx.Headers.Get("authorization"))
@@ -172,9 +174,11 @@ func TestResponseSnapshots_DownstreamIsOriginalClientAndUpstreamSurvivesMutation
 	), RouteMetadata{})
 
 	// A request header-phase policy rewrites the client header in place.
-	applyRequestHeaderMutations(ec.requestHeaderCtx.Headers, setRequestHeaderResult(
+	mutatedReq := applyRequestHeaderMutationsCOW(ec.requestHeaderCtx.Headers, ec.downstreamHeaders, setRequestHeaderResult(
 		map[string]string{"authorization": "Bearer mutated"}, nil,
 	))
+	ec.requestHeaderCtx.Headers = mutatedReq
+	ec.requestBodyCtx.Headers = mutatedReq
 
 	ec.buildResponseContexts(httpHeaders(
 		[2]string{":status", "200"},
@@ -188,9 +192,11 @@ func TestResponseSnapshots_DownstreamIsOriginalClientAndUpstreamSurvivesMutation
 		"response Downstream must be the original client header, not the mutated one")
 
 	// Now a response header-phase policy rewrites an upstream header.
-	applyResponseHeaderMutations(ec.responseHeaderCtx.ResponseHeaders, setResponseHeaderResult(
+	mutatedResp := applyResponseHeaderMutationsCOW(ec.responseHeaderCtx.ResponseHeaders, ec.responseHeaderCtx.Upstream.Response.Headers, setResponseHeaderResult(
 		map[string]string{"x-backend-signature": "sig-mutated"}, nil,
 	))
+	ec.responseHeaderCtx.ResponseHeaders = mutatedResp
+	ec.responseBodyCtx.ResponseHeaders = mutatedResp
 
 	// Mutable response headers reflect the mutation...
 	assert.Equal(t, []string{"sig-mutated"}, ec.responseBodyCtx.ResponseHeaders.Get("x-backend-signature"))

@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	extprocconfigv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -412,19 +413,32 @@ type generatedResponse struct {
 	outcome tracing.HTTPOutcome
 }
 
-// newPolicyExecutionContext creates a new execution context for a request
+var policyExecutionContextPool = sync.Pool{
+	New: func() any {
+		return new(PolicyExecutionContext)
+	},
+}
+
+// newPolicyExecutionContext borrows a zeroed execution context for a request.
+// Callers must call release() once the stream finishes and no references escape.
 func newPolicyExecutionContext(
 	server *ExternalProcessorServer,
 	routeKey string,
 	chain *registry.PolicyChain,
 ) *PolicyExecutionContext {
-	return &PolicyExecutionContext{
-		server:            server,
-		routeKey:          routeKey,
-		policyChain:       chain,
-		analyticsMetadata: make(map[string]interface{}),
-		dynamicMetadata:   make(map[string]map[string]interface{}),
-	}
+	ec := policyExecutionContextPool.Get().(*PolicyExecutionContext)
+	ec.server = server
+	ec.routeKey = routeKey
+	ec.policyChain = chain
+	ec.analyticsMetadata = make(map[string]interface{})
+	ec.dynamicMetadata = make(map[string]map[string]interface{})
+	return ec
+}
+
+// release zeroes all fields and returns the context to the pool.
+func (ec *PolicyExecutionContext) release() {
+	*ec = PolicyExecutionContext{}
+	policyExecutionContextPool.Put(ec)
 }
 
 // closeStreamDecompressors releases decoder goroutines when the ext_proc stream
@@ -1061,8 +1075,21 @@ func (ec *PolicyExecutionContext) processRequestHeaders(
 
 	// Propagate header mutations into the shared in-memory context so that body-phase
 	// policies (OnRequestBody / OnRequestBodyChunk) observe the post-mutation headers.
+	if ec.requestHeaderCtx.Headers != ec.requestBodyCtx.Headers {
+		ec.requestBodyCtx.Headers = ec.requestHeaderCtx.Headers
+		if ec.requestStreamContext != nil {
+			ec.requestStreamContext.Headers = ec.requestHeaderCtx.Headers
+		}
+	}
 	if !execResult.ShortCircuited {
-		applyRequestHeaderMutations(ec.requestHeaderCtx.Headers, execResult.Results)
+		mutated := applyRequestHeaderMutationsCOW(ec.requestHeaderCtx.Headers, ec.downstreamHeaders, execResult.Results)
+		if mutated != ec.requestHeaderCtx.Headers {
+			ec.requestHeaderCtx.Headers = mutated
+			ec.requestBodyCtx.Headers = mutated
+			if ec.requestStreamContext != nil {
+				ec.requestStreamContext.Headers = mutated
+			}
+		}
 		ec.syncRequestPseudoHeaders()
 	}
 
@@ -1630,7 +1657,26 @@ func (ec *PolicyExecutionContext) processResponseHeaders(
 
 	// Propagate header mutations into the shared in-memory context so that body-phase
 	// policies (OnResponseBody / OnResponseBodyChunk) observe the post-mutation headers.
-	applyResponseHeaderMutations(ec.responseHeaderCtx.ResponseHeaders, execResult.Results)
+	if ec.responseBodyCtx != nil && ec.responseHeaderCtx.ResponseHeaders != ec.responseBodyCtx.ResponseHeaders {
+		ec.responseBodyCtx.ResponseHeaders = ec.responseHeaderCtx.ResponseHeaders
+		if ec.responseStreamContext != nil {
+			ec.responseStreamContext.ResponseHeaders = ec.responseHeaderCtx.ResponseHeaders
+		}
+	}
+	var upstreamRespHeaders *policy.Headers
+	if ec.responseHeaderCtx.Upstream != nil && ec.responseHeaderCtx.Upstream.Response != nil {
+		upstreamRespHeaders = ec.responseHeaderCtx.Upstream.Response.Headers
+	}
+	mutatedResp := applyResponseHeaderMutationsCOW(ec.responseHeaderCtx.ResponseHeaders, upstreamRespHeaders, execResult.Results)
+	if mutatedResp != ec.responseHeaderCtx.ResponseHeaders {
+		ec.responseHeaderCtx.ResponseHeaders = mutatedResp
+		if ec.responseBodyCtx != nil {
+			ec.responseBodyCtx.ResponseHeaders = mutatedResp
+		}
+		if ec.responseStreamContext != nil {
+			ec.responseStreamContext.ResponseHeaders = mutatedResp
+		}
+	}
 
 	// A pass-through error is handed to the fault policies in the response-BODY phase, not
 	// here, so the error body is available to them (runFaultPoliciesOnResponse). Attaching
@@ -2113,11 +2159,9 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 
 	wrappedHeaders := policy.NewHeaders(headersMap)
 
-	// Capture a snapshot of the downstream (client) headers before any policy
-	// mutation. Header-phase policies mutate wrappedHeaders in
-	// place, so body/stream-phase validators need this pristine copy to inspect
-	// what the client actually sent.
-	ec.downstreamHeaders = cloneHeaders(wrappedHeaders)
+	// Share the initial header map copy-on-write with the downstream snapshot.
+	// Any header mutation clones lazily before modifying the mutable Headers instance.
+	ec.downstreamHeaders = wrappedHeaders
 	downstream := &policy.DownstreamContext{Request: &policy.DownstreamRequest{
 		Headers:   ec.downstreamHeaders,
 		Path:      path,
@@ -2244,10 +2288,8 @@ func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpH
 	// scalar fields populated and guarantees no drift from the request phase.
 	downstream := ec.requestHeaderCtx.Downstream
 
-	// Upstream: the route's resolved upstream target plus a snapshot of the
-	// original upstream response headers, captured before any response-header
-	// policy mutation.
-	upstream := toResponseUpstream(ec.defaultUpstream, cloneHeaders(responseHeaders), responseStatus)
+	// Upstream: share the initial header map copy-on-write; any mutation clones lazily.
+	upstream := toResponseUpstream(ec.defaultUpstream, responseHeaders, responseStatus)
 
 	ec.responseHeaderCtx = &policy.ResponseHeaderContext{
 		SharedContext:   ec.sharedCtx,
@@ -2412,14 +2454,24 @@ func toResponseUpstream(info *policyenginev1.UpstreamInfo, respHeaders *policy.H
 // requestHeaderCtx, requestBodyCtx, and requestStreamContext all point to the same
 // *Headers instance, so one in-place update covers all three.
 func applyRequestHeaderMutations(headers *policy.Headers, results []executor.RequestHeaderPolicyResult) {
-	values := headers.UnsafeInternalValues()
+	_ = applyRequestHeaderMutationsCOW(headers, nil, results)
+}
+
+func applyRequestHeaderMutationsCOW(headers, snapshot *policy.Headers, results []executor.RequestHeaderPolicyResult) *policy.Headers {
+	var values map[string][]string
 	for _, pr := range results {
 		if pr.Skipped || pr.Action == nil {
 			continue
 		}
 		mods, ok := pr.Action.(policy.UpstreamRequestHeaderModifications)
-		if !ok {
+		if !ok || (len(mods.HeadersToSet) == 0 && len(mods.HeadersToRemove) == 0) {
 			continue
+		}
+		if values == nil {
+			if snapshot != nil && headers == snapshot {
+				headers = cloneHeaders(headers)
+			}
+			values = headers.UnsafeInternalValues()
 		}
 		for k, v := range mods.HeadersToSet {
 			values[strings.ToLower(k)] = []string{v}
@@ -2428,6 +2480,7 @@ func applyRequestHeaderMutations(headers *policy.Headers, results []executor.Req
 			delete(values, strings.ToLower(k))
 		}
 	}
+	return headers
 }
 
 // syncRequestPseudoHeaders reads :path, :method, :authority, and :scheme from the
@@ -2467,14 +2520,24 @@ func (ec *PolicyExecutionContext) syncRequestPseudoHeaders() {
 // responseHeaderCtx, responseBodyCtx, and responseStreamContext all point to the same
 // *Headers instance, so one in-place update covers all three.
 func applyResponseHeaderMutations(headers *policy.Headers, results []executor.ResponseHeaderPolicyResult) {
-	values := headers.UnsafeInternalValues()
+	_ = applyResponseHeaderMutationsCOW(headers, nil, results)
+}
+
+func applyResponseHeaderMutationsCOW(headers, snapshot *policy.Headers, results []executor.ResponseHeaderPolicyResult) *policy.Headers {
+	var values map[string][]string
 	for _, pr := range results {
 		if pr.Skipped || pr.Action == nil {
 			continue
 		}
 		mods, ok := pr.Action.(policy.DownstreamResponseHeaderModifications)
-		if !ok {
+		if !ok || (len(mods.HeadersToSet) == 0 && len(mods.HeadersToRemove) == 0) {
 			continue
+		}
+		if values == nil {
+			if snapshot != nil && headers == snapshot {
+				headers = cloneHeaders(headers)
+			}
+			values = headers.UnsafeInternalValues()
 		}
 		for k, v := range mods.HeadersToSet {
 			values[strings.ToLower(k)] = []string{v}
@@ -2483,6 +2546,7 @@ func applyResponseHeaderMutations(headers *policy.Headers, results []executor.Re
 			delete(values, strings.ToLower(k))
 		}
 	}
+	return headers
 }
 
 // anyPolicyNeedsMoreRequestData returns true if any streaming request policy that
