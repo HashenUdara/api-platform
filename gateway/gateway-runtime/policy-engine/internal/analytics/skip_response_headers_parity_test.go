@@ -33,7 +33,7 @@ import (
 )
 
 func TestPrepareAnalyticEvent_SkipResponseHeadersParityWithSend(t *testing.T) {
-	store := correlation.NewStore(10, time.Minute, 16)
+	store := correlation.NewStore(32, time.Minute, 16)
 	a := NewAnalytics(&config.Config{})
 	a.SetCorrelationStore(store)
 
