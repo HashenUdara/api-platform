@@ -24,8 +24,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocconfigv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -37,6 +39,7 @@ import (
 	"github.com/wso2/api-platform/gateway/gateway-runtime/policy-engine/internal/registry"
 	"github.com/wso2/api-platform/gateway/gateway-runtime/policy-engine/internal/resolver"
 	"github.com/wso2/api-platform/gateway/gateway-runtime/policy-engine/internal/tracing"
+	"github.com/wso2/api-platform/gateway/gateway-runtime/policy-engine/internal/utils"
 	policy "github.com/wso2/api-platform/sdk/core/policy/v1alpha2"
 	policyenginev1 "github.com/wso2/api-platform/sdk/core/policyengine"
 )
@@ -412,19 +415,67 @@ type generatedResponse struct {
 	outcome tracing.HTTPOutcome
 }
 
-// newPolicyExecutionContext creates a new execution context for a request
+// newPolicyExecutionContext creates a new execution context for a request.
+// analyticsMetadata and dynamicMetadata are allocated lazily on first write.
 func newPolicyExecutionContext(
 	server *ExternalProcessorServer,
 	routeKey string,
 	chain *registry.PolicyChain,
 ) *PolicyExecutionContext {
 	return &PolicyExecutionContext{
-		server:            server,
-		routeKey:          routeKey,
-		policyChain:       chain,
-		analyticsMetadata: make(map[string]interface{}),
-		dynamicMetadata:   make(map[string]map[string]interface{}),
+		server:      server,
+		routeKey:    routeKey,
+		policyChain: chain,
 	}
+}
+
+func (ec *PolicyExecutionContext) setAnalyticsMetadata(key string, value interface{}) {
+	if ec.analyticsMetadata == nil {
+		ec.analyticsMetadata = make(map[string]interface{}, 4)
+	}
+	ec.analyticsMetadata[key] = value
+}
+
+func (ec *PolicyExecutionContext) ensureDynamicMetadataNamespace(namespace string) map[string]interface{} {
+	if ec.dynamicMetadata == nil {
+		ec.dynamicMetadata = make(map[string]map[string]interface{}, 2)
+	}
+	ns := ec.dynamicMetadata[namespace]
+	if ns == nil {
+		ns = make(map[string]interface{}, 4)
+		ec.dynamicMetadata[namespace] = ns
+	}
+	return ns
+}
+
+func (ec *PolicyExecutionContext) mergeDynamicMetadata(src map[string]map[string]interface{}) {
+	if len(src) == 0 {
+		return
+	}
+	if ec.dynamicMetadata == nil {
+		ec.dynamicMetadata = make(map[string]map[string]interface{}, len(src))
+	}
+	mergeDynamicMetadata(ec.dynamicMetadata, src)
+}
+
+type requestContextSlab struct {
+	sharedCtx      policy.SharedContext
+	downstream     policy.DownstreamContext
+	downstreamReq  policy.DownstreamRequest
+	reqHeaderCtx   policy.RequestHeaderContext
+	reqBodyCtx     policy.RequestContext
+	reqStreamCtx   policy.RequestStreamContext
+	upstream       policy.UpstreamRequestContext
+	bodyEOS        policy.Body
+}
+
+type responseContextSlab struct {
+	respHeaderCtx policy.ResponseHeaderContext
+	respBodyCtx   policy.ResponseContext
+	respStreamCtx policy.ResponseStreamContext
+	upstream      policy.UpstreamResponseContext
+	upstreamResp  policy.UpstreamResponse
+	bodyEOS       policy.Body
 }
 
 // closeStreamDecompressors releases decoder goroutines when the ext_proc stream
@@ -1065,10 +1116,9 @@ func (ec *PolicyExecutionContext) processRequestHeaders(
 		return ec.handlePolicyError(ctx, err, "request_headers"), nil
 	}
 
-	// Propagate header mutations into the shared in-memory context so that body-phase
-	// policies (OnRequestBody / OnRequestBodyChunk) observe the post-mutation headers.
+	// Header mutations were already applied in-place by executor.ExecuteRequestHeaderPolicies;
+	// keep pseudo-header struct fields synchronized with the mutated map.
 	if !execResult.ShortCircuited {
-		applyRequestHeaderMutations(ec.requestHeaderCtx.Headers, execResult.Results)
 		ec.syncRequestPseudoHeaders()
 	}
 
@@ -1631,9 +1681,7 @@ func (ec *PolicyExecutionContext) processResponseHeaders(
 		return ec.handlePolicyError(ctx, err, "response_headers"), nil
 	}
 
-	// Propagate header mutations into the shared in-memory context so that body-phase
-	// policies (OnResponseBody / OnResponseBodyChunk) observe the post-mutation headers.
-	applyResponseHeaderMutations(ec.responseHeaderCtx.ResponseHeaders, execResult.Results)
+	// Header mutations were already applied in-place by executor.ExecuteResponseHeaderPolicies.
 
 	// A pass-through error is handed to the fault policies in the response-BODY phase, not
 	// here, so the error body is available to them (runFaultPoliciesOnResponse). Attaching
@@ -2041,56 +2089,71 @@ func (ec *PolicyExecutionContext) applyBoundResolution(bound resolver.BoundResol
 // Both requestHeaderCtx and requestBodyCtx are initialized here; requestBodyCtx.Body
 // is populated later in processRequestBody when body data arrives.
 func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHeaders, routeMetadata RouteMetadata) {
-	headersMap := make(map[string][]string)
-	var path, method, authority, scheme, requestID string
-
+	var rawHeaders []*corev3.HeaderValue
 	if headers.Headers != nil {
-		for _, header := range headers.Headers.GetHeaders() {
-			key := header.Key
-			value := string(header.RawValue)
-			headersMap[key] = append(headersMap[key], value)
+		rawHeaders = headers.Headers.GetHeaders()
+	}
+	wrappedHeaders := policy.NewHeaders(nil)
+	headersMap := wrappedHeaders.UnsafeInternalValues()
+	var singles []string
+	if len(rawHeaders) > 0 {
+		singles = make([]string, len(rawHeaders))
+	}
+	var path, method, authority, scheme, requestID string
+	singleIdx := 0
 
-			switch key {
-			case ":path":
-				path = value
-			case ":method":
-				method = value
-			case ":authority":
-				authority = value
-			case ":scheme":
-				scheme = value
-			case "x-request-id":
-				if requestID == "" {
-					requestID = value
-				}
-			case "content-encoding":
-				// Only encodings the kernel can round-trip are recorded; anything
-				// else is flagged so the request is rejected outright before any
-				// body policy runs (see rejectUnsupportedRequestEncoding).
-				//
-				// This value is chosen by the caller, so treating an unrecognised
-				// one as "no encoding" would be a policy bypass primitive: the body
-				// would reach policies as opaque compressed bytes, match nothing,
-				// and be forwarded to the upstream unchanged — guardrails, content
-				// moderation and schema validation all silently skipped by setting
-				// a header. Content codings are case-insensitive tokens
-				// (RFC 9110 §8.4.1), so normalise before matching or "GZIP" alone
-				// would take that path.
-				encoding := strings.ToLower(strings.TrimSpace(value))
-				if isRecompressibleEncoding(encoding) {
-					ec.requestContentEncoding = encoding
-				} else if encoding != "" && encoding != encodingIdentity {
-					ec.requestEncodingUnsupported = true
-				}
+	for _, header := range rawHeaders {
+		key := utils.ToLowerASCII(header.Key)
+		value := string(header.RawValue)
+		if existing, exists := headersMap[key]; !exists {
+			singles[singleIdx] = value
+			headersMap[key] = singles[singleIdx : singleIdx+1 : singleIdx+1]
+			singleIdx++
+		} else {
+			headersMap[key] = append(existing, value)
+		}
+
+		switch key {
+		case ":path":
+			path = value
+		case ":method":
+			method = value
+		case ":authority":
+			authority = value
+		case ":scheme":
+			scheme = value
+		case "x-request-id":
+			if requestID == "" {
+				requestID = value
+			}
+		case "content-encoding":
+			// Only encodings the kernel can round-trip are recorded; anything
+			// else is flagged so the request is rejected outright before any
+			// body policy runs (see rejectUnsupportedRequestEncoding).
+			//
+			// This value is chosen by the caller, so treating an unrecognised
+			// one as "no encoding" would be a policy bypass primitive: the body
+			// would reach policies as opaque compressed bytes, match nothing,
+			// and be forwarded to the upstream unchanged — guardrails, content
+			// moderation and schema validation all silently skipped by setting
+			// a header. Content codings are case-insensitive tokens
+			// (RFC 9110 §8.4.1), so normalise before matching or "GZIP" alone
+			// would take that path.
+			encoding := utils.ToLowerASCII(strings.TrimSpace(value))
+			if isRecompressibleEncoding(encoding) {
+				ec.requestContentEncoding = encoding
+			} else if encoding != "" && encoding != encodingIdentity {
+				ec.requestEncodingUnsupported = true
 			}
 		}
 	}
-
 	if requestID == "" {
 		requestID = uuid.New().String()
 	}
 
-	sharedCtx := &policy.SharedContext{
+	slab := new(requestContextSlab)
+	sharedCtx := &slab.sharedCtx
+	*sharedCtx = policy.SharedContext{
 		RequestID:     requestID,
 		ProjectID:     routeMetadata.ProjectID,
 		AgentID:       routeMetadata.AgentID,
@@ -2113,23 +2176,32 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 	ec.sharedCtx = sharedCtx
 	ec.requestID = requestID
 
-	wrappedHeaders := policy.NewHeaders(headersMap)
-
 	// Capture a snapshot of the downstream (client) headers before any policy
 	// mutation. Header-phase policies mutate wrappedHeaders in
 	// place, so body/stream-phase validators need this pristine copy to inspect
 	// what the client actually sent.
 	ec.downstreamHeaders = cloneHeaders(wrappedHeaders)
-	downstream := &policy.DownstreamContext{Request: &policy.DownstreamRequest{
+	slab.downstreamReq = policy.DownstreamRequest{
 		Headers:   ec.downstreamHeaders,
 		Path:      path,
 		Method:    method,
 		Authority: authority,
 		Scheme:    scheme,
-	}}
+	}
+	slab.downstream = policy.DownstreamContext{Request: &slab.downstreamReq}
+	downstream := &slab.downstream
+
+	var reqUpstream *policy.UpstreamRequestContext
+	if ec.defaultUpstream != nil {
+		slab.upstream = policy.UpstreamRequestContext{
+			URL:      ec.defaultUpstream.URL,
+			BasePath: ec.defaultUpstream.BasePath,
+		}
+		reqUpstream = &slab.upstream
+	}
 
 	ec.clientPath = path
-	ec.requestHeaderCtx = &policy.RequestHeaderContext{
+	slab.reqHeaderCtx = policy.RequestHeaderContext{
 		SharedContext: sharedCtx,
 		Headers:       wrappedHeaders,
 		Path:          path,
@@ -2138,16 +2210,18 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 		Scheme:        scheme,
 		Vhost:         routeMetadata.Vhost,
 		Downstream:    downstream,
-		Upstream:      toRequestUpstream(ec.defaultUpstream),
+		Upstream:      reqUpstream,
 	}
+	ec.requestHeaderCtx = &slab.reqHeaderCtx
 
 	// requestBodyCtx shares the same shared context and headers; Body is set later.
 	ec.requestHeadersEndOfStream = headers.EndOfStream
 	var bodyEOS *policy.Body
 	if headers.EndOfStream {
-		bodyEOS = &policy.Body{EndOfStream: true}
+		slab.bodyEOS = policy.Body{EndOfStream: true}
+		bodyEOS = &slab.bodyEOS
 	}
-	ec.requestBodyCtx = &policy.RequestContext{
+	slab.reqBodyCtx = policy.RequestContext{
 		SharedContext: sharedCtx,
 		Headers:       wrappedHeaders,
 		Body:          bodyEOS,
@@ -2158,11 +2232,12 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 		Vhost:         routeMetadata.Vhost,
 		UpstreamInfo:  ec.defaultUpstream,
 		Downstream:    downstream,
-		Upstream:      toRequestUpstream(ec.defaultUpstream),
+		Upstream:      reqUpstream,
 	}
+	ec.requestBodyCtx = &slab.reqBodyCtx
 
 	// Build the streaming context once; reused across all chunks for this request.
-	ec.requestStreamContext = &policy.RequestStreamContext{
+	slab.reqStreamCtx = policy.RequestStreamContext{
 		SharedContext: sharedCtx,
 		Headers:       wrappedHeaders,
 		Path:          path,
@@ -2171,8 +2246,9 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 		Scheme:        scheme,
 		Vhost:         routeMetadata.Vhost,
 		Downstream:    downstream,
-		Upstream:      toRequestUpstream(ec.defaultUpstream),
+		Upstream:      reqUpstream,
 	}
+	ec.requestStreamContext = &slab.reqStreamCtx
 
 	// Detect request streaming at context-build time while headers are available.
 	// Only enable streaming when the client actually sends a streaming body
@@ -2195,50 +2271,63 @@ func (ec *PolicyExecutionContext) buildRequestContexts(headers *extprocv3.HttpHe
 // ResponseHeaders instance so that mutations applied by header-phase policies are
 // immediately visible to body-phase policies.
 func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpHeaders) {
-	responseHeadersMap := make(map[string][]string)
-	var responseStatus int
-
+	var rawHeaders []*corev3.HeaderValue
 	if headers.Headers != nil {
-		for _, header := range headers.Headers.GetHeaders() {
-			key := header.Key
-			value := string(header.RawValue)
-			responseHeadersMap[key] = append(responseHeadersMap[key], value)
+		rawHeaders = headers.Headers.GetHeaders()
+	}
+	responseHeaders := policy.NewHeaders(nil)
+	responseHeadersMap := responseHeaders.UnsafeInternalValues()
+	var singles []string
+	if len(rawHeaders) > 0 {
+		singles = make([]string, len(rawHeaders))
+	}
+	var responseStatus int
+	singleIdx := 0
 
-			switch key {
-			case ":status":
-				// Convert status string to int
-				_, err := fmt.Sscanf(value, "%d", &responseStatus)
-				if err != nil {
-					slog.Warn("Failed to parse response status code",
-						"request_id", ec.requestID,
-						"status_value", value,
-						"error", err,
-					)
-				}
-			case "content-encoding":
-				// Only encodings the kernel can actually decompress AND re-compress
-				// are recorded. Anything else is flagged and the response is rejected
-				// at the header phase when the chain requires the body — the
-				// decompressor would otherwise hand policies raw compressed bytes, so
-				// a content-rewriting policy silently matches nothing (pii-masking-regex
-				// delivering "[EMAIL_0000]" to the client instead of restoring it, with
-				// no error anywhere).
-				//
-				// Content codings are case-insensitive tokens (RFC 9110 §8.4.1), so
-				// normalise before matching — the decompressor/compressor switches are
-				// lowercase-only and would otherwise miss a "GZIP" response.
-				encoding := strings.ToLower(strings.TrimSpace(value))
-				if isRecompressibleEncoding(encoding) {
-					ec.responseContentEncoding = encoding
-				} else if encoding != "" && encoding != encodingIdentity {
-					ec.responseEncodingUnsupported = true
-				}
+	for _, header := range rawHeaders {
+		key := utils.ToLowerASCII(header.Key)
+		value := string(header.RawValue)
+		if existing, exists := responseHeadersMap[key]; !exists {
+			singles[singleIdx] = value
+			responseHeadersMap[key] = singles[singleIdx : singleIdx+1 : singleIdx+1]
+			singleIdx++
+		} else {
+			responseHeadersMap[key] = append(existing, value)
+		}
+
+		switch key {
+		case ":status":
+			// Fast path for standard integer status codes; fall back to fmt.Sscanf
+			// only on error to preserve prefix-parsing parity on unusual inputs.
+			if code, err := strconv.Atoi(value); err == nil {
+				responseStatus = code
+			} else if _, err := fmt.Sscanf(value, "%d", &responseStatus); err != nil {
+				slog.Warn("Failed to parse response status code",
+					"request_id", ec.requestID,
+					"status_value", value,
+					"error", err,
+				)
+			}
+		case "content-encoding":
+			// Only encodings the kernel can actually decompress AND re-compress
+			// are recorded. Anything else is flagged and the response is rejected
+			// at the header phase when the chain requires the body — the
+			// decompressor would otherwise hand policies raw compressed bytes, so
+			// a content-rewriting policy silently matches nothing (pii-masking-regex
+			// delivering "[EMAIL_0000]" to the client instead of restoring it, with
+			// no error anywhere).
+			//
+			// Content codings are case-insensitive tokens (RFC 9110 §8.4.1), so
+			// normalise before matching — the decompressor/compressor switches are
+			// lowercase-only and would otherwise miss a "GZIP" response.
+			encoding := utils.ToLowerASCII(strings.TrimSpace(value))
+			if isRecompressibleEncoding(encoding) {
+				ec.responseContentEncoding = encoding
+			} else if encoding != "" && encoding != encodingIdentity {
+				ec.responseEncodingUnsupported = true
 			}
 		}
 	}
-
-	responseHeaders := policy.NewHeaders(responseHeadersMap)
-
 	// Downstream snapshot: reuse the request-time snapshot built in
 	// buildRequestContexts, which already carries the pristine client headers
 	// (ec.downstreamHeaders) plus path/method/authority/scheme. Reusing it —
@@ -2246,12 +2335,19 @@ func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpH
 	// scalar fields populated and guarantees no drift from the request phase.
 	downstream := ec.requestHeaderCtx.Downstream
 
+	slab := new(responseContextSlab)
 	// Upstream: the route's resolved upstream target plus a snapshot of the
 	// original upstream response headers, captured before any response-header
 	// policy mutation.
-	upstream := toResponseUpstream(ec.defaultUpstream, cloneHeaders(responseHeaders), responseStatus)
+	slab.upstreamResp = policy.UpstreamResponse{Headers: cloneHeaders(responseHeaders), StatusCode: responseStatus}
+	slab.upstream = policy.UpstreamResponseContext{Response: &slab.upstreamResp}
+	if ec.defaultUpstream != nil {
+		slab.upstream.URL = ec.defaultUpstream.URL
+		slab.upstream.BasePath = ec.defaultUpstream.BasePath
+	}
+	upstream := &slab.upstream
 
-	ec.responseHeaderCtx = &policy.ResponseHeaderContext{
+	slab.respHeaderCtx = policy.ResponseHeaderContext{
 		SharedContext:   ec.sharedCtx,
 		RequestHeaders:  ec.requestHeaderCtx.Headers,
 		RequestBody:     ec.requestBodyCtx.Body,
@@ -2262,13 +2358,15 @@ func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpH
 		Downstream:      downstream,
 		Upstream:        upstream,
 	}
+	ec.responseHeaderCtx = &slab.respHeaderCtx
 
 	ec.responseHeadersEndOfStream = headers.EndOfStream
 	var responseBodyEOS *policy.Body
 	if headers.EndOfStream {
-		responseBodyEOS = &policy.Body{EndOfStream: true}
+		slab.bodyEOS = policy.Body{EndOfStream: true}
+		responseBodyEOS = &slab.bodyEOS
 	}
-	ec.responseBodyCtx = &policy.ResponseContext{
+	slab.respBodyCtx = policy.ResponseContext{
 		SharedContext:   ec.sharedCtx,
 		RequestHeaders:  ec.requestHeaderCtx.Headers,
 		RequestBody:     ec.requestBodyCtx.Body,
@@ -2280,9 +2378,10 @@ func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpH
 		Downstream:      downstream,
 		Upstream:        upstream,
 	}
+	ec.responseBodyCtx = &slab.respBodyCtx
 
 	// Build the streaming context once; reused across all chunks for this response.
-	ec.responseStreamContext = &policy.ResponseStreamContext{
+	slab.respStreamCtx = policy.ResponseStreamContext{
 		SharedContext:   ec.sharedCtx,
 		RequestHeaders:  ec.requestHeaderCtx.Headers,
 		RequestBody:     ec.requestBodyCtx.Body,
@@ -2293,6 +2392,7 @@ func (ec *PolicyExecutionContext) buildResponseContexts(headers *extprocv3.HttpH
 		Downstream:      downstream,
 		Upstream:        upstream,
 	}
+	ec.responseStreamContext = &slab.respStreamCtx
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -2439,10 +2539,10 @@ func applyRequestHeaderMutations(headers *policy.Headers, results []executor.Req
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			values[strings.ToLower(k)] = []string{v}
+			values[utils.ToLowerASCII(k)] = []string{v}
 		}
 		for _, k := range mods.HeadersToRemove {
-			delete(values, strings.ToLower(k))
+			delete(values, utils.ToLowerASCII(k))
 		}
 	}
 }
@@ -2494,10 +2594,10 @@ func applyResponseHeaderMutations(headers *policy.Headers, results []executor.Re
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			values[strings.ToLower(k)] = []string{v}
+			values[utils.ToLowerASCII(k)] = []string{v}
 		}
 		for _, k := range mods.HeadersToRemove {
-			delete(values, strings.ToLower(k))
+			delete(values, utils.ToLowerASCII(k))
 		}
 	}
 }

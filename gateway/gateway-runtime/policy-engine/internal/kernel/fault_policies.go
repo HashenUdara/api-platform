@@ -676,18 +676,14 @@ func (ec *PolicyExecutionContext) foldFaultTelemetry(
 				immResp.AnalyticsMetadata = make(map[string]interface{})
 			}
 			immResp.AnalyticsMetadata[k] = v
-			if ec.analyticsMetadata != nil {
-				ec.analyticsMetadata[k] = v
-			}
+			ec.setAnalyticsMetadata(k, v)
 		}
 		if len(res.Response.DynamicMetadata) > 0 {
 			if immResp.DynamicMetadata == nil {
 				immResp.DynamicMetadata = make(map[string]map[string]interface{})
 			}
 			mergeDynamicMetadata(immResp.DynamicMetadata, res.Response.DynamicMetadata)
-			if ec.dynamicMetadata != nil {
-				mergeDynamicMetadata(ec.dynamicMetadata, res.Response.DynamicMetadata)
-			}
+			ec.mergeDynamicMetadata(res.Response.DynamicMetadata)
 		}
 	}
 }

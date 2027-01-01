@@ -586,6 +586,8 @@ func (t *Translator) createRouteFromRDC(routeKey string, rdcRoute *models.Route,
 			// still stripped, so a client cannot steer the request through it.
 			r.GetRoute().ClusterSpecifier = &route.RouteAction_Cluster{Cluster: cluster}
 		}
+	} else if t.tryOffloadStaticHeaderPolicies(r, routeKey, rdcRoute, rdc, t.canBypassAnalyticsOnlyRestRoute()) {
+		// Offloaded statically to Envoy; ext_proc and Lua disabled and default cluster pinned.
 	} else if !routeNeedsLuaFilter(routeKey, rdcRoute, rdc) {
 		if err := disableLuaFilter(r); err != nil {
 			// Fail closed: keep Lua in the path rather than drop the route.

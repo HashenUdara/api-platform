@@ -67,8 +67,10 @@ func TestNewPolicyExecutionContext(t *testing.T) {
 	require.NotNil(t, execCtx)
 	assert.Equal(t, "test-route", execCtx.routeKey)
 	assert.Equal(t, chain, execCtx.policyChain)
-	assert.NotNil(t, execCtx.analyticsMetadata)
 	assert.Empty(t, execCtx.analyticsMetadata)
+	execCtx.setAnalyticsMetadata("k", "v")
+	require.NotNil(t, execCtx.analyticsMetadata)
+	assert.Equal(t, "v", execCtx.analyticsMetadata["k"])
 }
 
 func TestPolicyExecutionContext_CloseStreamDecompressors(t *testing.T) {

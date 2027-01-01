@@ -137,11 +137,7 @@ func NewMoesif(moesifCfg *config.MoesifPublisherConfig) *Moesif {
 		moesifCfg.BatchSize,
 		moesifCfg.TimerWakeupSeconds
 
-	var apiEndpoint *string
-	if moesifCfg.BaseURL != "" {
-		apiEndpoint = &moesifCfg.BaseURL
-	}
-	apiClient := moesifapi.NewAPI(moesifApplicationId, apiEndpoint, eventQueueSize, batchSize, timerWakeupSeconds)
+	apiClient := newMoesifBatchClient(moesifApplicationId, moesifCfg.BaseURL, eventQueueSize, batchSize, timerWakeupSeconds)
 	initialCap := 0
 	if batchSize > 0 {
 		initialCap = batchSize

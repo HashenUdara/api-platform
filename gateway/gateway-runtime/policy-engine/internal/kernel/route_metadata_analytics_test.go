@@ -138,7 +138,7 @@ func TestBuildAnalyticsStruct_KeepsStaticRouteMetadataOnFallbackCases(t *testing
 	t.Run("loopback hop", func(t *testing.T) {
 		store := correlation.NewStore(100, time.Minute, 4)
 		ec := testRouteMetadataExecCtx(k, store, routeKey, matchingSC())
-		ec.analyticsMetadata[analyticsInternalLoopbackKey] = "true"
+		ec.setAnalyticsMetadata(analyticsInternalLoopbackKey, "true")
 		st, err := buildAnalyticsStruct(map[string]any{}, ec)
 		require.NoError(t, err)
 		assert.Equal(t, "api-1", st.Fields[APIIDKey].GetStringValue())

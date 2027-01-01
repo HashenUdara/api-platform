@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/wso2/api-platform/gateway/gateway-runtime/policy-engine/internal/utils"
@@ -154,10 +153,10 @@ func (c *ChainExecutor) ExecuteRequestHeaderPolicies(
 		if mod, ok := action.(policy.UpstreamRequestHeaderModifications); ok {
 			internalHeaders := reqCtx.Headers.UnsafeInternalValues()
 			for k, v := range mod.HeadersToSet {
-				internalHeaders[strings.ToLower(k)] = []string{v}
+				internalHeaders[utils.ToLowerASCII(k)] = []string{v}
 			}
 			for _, k := range mod.HeadersToRemove {
-				delete(internalHeaders, strings.ToLower(k))
+				delete(internalHeaders, utils.ToLowerASCII(k))
 			}
 			if mod.Path != nil {
 				reqCtx.Path = *mod.Path
@@ -470,10 +469,10 @@ func (c *ChainExecutor) ExecuteResponseHeaderPolicies(
 		if mod, ok := action.(policy.DownstreamResponseHeaderModifications); ok {
 			internalHeaders := respCtx.ResponseHeaders.UnsafeInternalValues()
 			for k, v := range mod.HeadersToSet {
-				internalHeaders[strings.ToLower(k)] = []string{v}
+				internalHeaders[utils.ToLowerASCII(k)] = []string{v}
 			}
 			for _, k := range mod.HeadersToRemove {
-				delete(internalHeaders, strings.ToLower(k))
+				delete(internalHeaders, utils.ToLowerASCII(k))
 			}
 		}
 

@@ -160,7 +160,7 @@ func TestCorrelation_LoopbackHopDoesNotTouchOuterEntry(t *testing.T) {
 	assert.Contains(t, st.GetFields(), "request_headers", "loopback hop keeps its data in metadata")
 	assert.NotContains(t, st.GetFields(), analytics.CorrelationTokenKey)
 
-	loopback.analyticsMetadata[analyticsInternalLoopbackKey] = "true"
+	loopback.setAnalyticsMetadata(analyticsInternalLoopbackKey, "true")
 	loopback.responseFinished = true
 	server.completeCorrelationEntry(loopback)
 

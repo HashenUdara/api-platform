@@ -134,7 +134,7 @@ func (ec *PolicyExecutionContext) collectPostRequestAnalytics(analyticsData map[
 		}
 		for k, v := range extra {
 			analyticsData[k] = v
-			ec.analyticsMetadata[k] = v
+			ec.setAnalyticsMetadata(k, v)
 		}
 		added = true
 	}

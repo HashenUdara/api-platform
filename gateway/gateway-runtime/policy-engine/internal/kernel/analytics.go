@@ -376,8 +376,14 @@ func canOmitStaticRouteMetadata(execCtx *PolicyExecutionContext, analyticsData m
 // analytics_data field (API identity, auth context, subscription, AI/MCP metadata)
 // is unaffected.
 func buildAnalyticsStruct(analyticsData map[string]any, execCtx *PolicyExecutionContext) (*structpb.Struct, error) {
-	// Start with the analytics data from policies
-	fields := make(map[string]*structpb.Value)
+	// Allocate the fields map lazily so empty analytics structs avoid an allocation.
+	var fields map[string]*structpb.Value
+	ensureFields := func() map[string]*structpb.Value {
+		if fields == nil {
+			fields = make(map[string]*structpb.Value)
+		}
+		return fields
+	}
 
 	// Add policy-provided analytics data
 	inProcess := correlatesInProcess(execCtx, analyticsData)
@@ -397,23 +403,24 @@ func buildAnalyticsStruct(analyticsData map[string]any, execCtx *PolicyExecution
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert analytics value for key %s: %w", key, err)
 		}
-		fields[key] = val
+		ensureFields()[key] = val
 	}
 	if ignored && execCtx.correlationToken != "" {
-		releaseCorrelationEntry(execCtx, analyticsData, fields)
+		releaseCorrelationEntry(execCtx, analyticsData, ensureFields())
 	}
 	// Every phase repeats the token once the stream has one, so whichever
 	// analytics_data Envoy ends up with tells the ALS handler where this request's
 	// stored fields are.
 	if execCtx != nil && execCtx.correlationToken != "" {
-		fields[analytics.CorrelationTokenKey] = structpb.NewStringValue(execCtx.correlationToken)
+		ensureFields()[analytics.CorrelationTokenKey] = structpb.NewStringValue(execCtx.correlationToken)
 	}
 	// Only a sampled span is exported, so an unsampled request's ids would point at a
 	// trace no backend has.
 	if execCtx != nil && execCtx.rootSpan != nil {
 		if sc := execCtx.rootSpan.SpanContext(); sc.IsValid() && sc.IsSampled() {
-			fields[analytics.TraceIDKey] = structpb.NewStringValue(sc.TraceID().String())
-			fields[analytics.SpanIDKey] = structpb.NewStringValue(sc.SpanID().String())
+			f := ensureFields()
+			f[analytics.TraceIDKey] = structpb.NewStringValue(sc.TraceID().String())
+			f[analytics.SpanIDKey] = structpb.NewStringValue(sc.SpanID().String())
 		}
 	}
 
@@ -422,32 +429,32 @@ func buildAnalyticsStruct(analyticsData map[string]any, execCtx *PolicyExecution
 		sharedCtx := execCtx.sharedCtx
 		if !canOmitStaticRouteMetadata(execCtx, analyticsData, inProcess) {
 			if sharedCtx.APIId != "" {
-				fields[APIIDKey] = structpb.NewStringValue(sharedCtx.APIId)
+				ensureFields()[APIIDKey] = structpb.NewStringValue(sharedCtx.APIId)
 			}
 			if sharedCtx.APIName != "" {
-				fields[APINameKey] = structpb.NewStringValue(sharedCtx.APIName)
+				ensureFields()[APINameKey] = structpb.NewStringValue(sharedCtx.APIName)
 			}
 			if sharedCtx.APIVersion != "" {
-				fields[APIVersionKey] = structpb.NewStringValue(sharedCtx.APIVersion)
+				ensureFields()[APIVersionKey] = structpb.NewStringValue(sharedCtx.APIVersion)
 			}
 			if sharedCtx.APIContext != "" {
-				fields[APIContextKey] = structpb.NewStringValue(sharedCtx.APIContext)
+				ensureFields()[APIContextKey] = structpb.NewStringValue(sharedCtx.APIContext)
 			}
 			if sharedCtx.OperationPath != "" {
-				fields[OperationPathKey] = structpb.NewStringValue(sharedCtx.OperationPath)
+				ensureFields()[OperationPathKey] = structpb.NewStringValue(sharedCtx.OperationPath)
 			}
 			if sharedCtx.APIKind != "" {
-				fields[APIKindKey] = structpb.NewStringValue(string(sharedCtx.APIKind))
+				ensureFields()[APIKindKey] = structpb.NewStringValue(string(sharedCtx.APIKind))
 			}
 			if sharedCtx.ProjectID != "" {
-				fields[ProjectIDKey] = structpb.NewStringValue(sharedCtx.ProjectID)
+				ensureFields()[ProjectIDKey] = structpb.NewStringValue(sharedCtx.ProjectID)
 			}
 		}
 		// Omitted rather than empty-stringed when the route resolved directly, so a
 		// consumer can tell "this kind has no operation dimension" from "the
 		// operation was not determined".
 		if sharedCtx.ResolvedOperation != "" {
-			fields[ResolvedOperationKey] = structpb.NewStringValue(sharedCtx.ResolvedOperation)
+			ensureFields()[ResolvedOperationKey] = structpb.NewStringValue(sharedCtx.ResolvedOperation)
 		}
 	}
 

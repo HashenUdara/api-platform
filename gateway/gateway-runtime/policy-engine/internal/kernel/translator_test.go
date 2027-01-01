@@ -43,7 +43,7 @@ import (
 // =============================================================================
 
 func TestBuildHeaderMutationFromOps_Empty(t *testing.T) {
-	ops := map[string][]*headerOp{}
+	ops := map[string][]headerOp{}
 
 	result := buildHeaderMutationFromOps(ops)
 
@@ -53,7 +53,7 @@ func TestBuildHeaderMutationFromOps_Empty(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_SingleSet(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-custom": {{opType: "set", value: "value1"}},
 	}
 
@@ -66,7 +66,7 @@ func TestBuildHeaderMutationFromOps_SingleSet(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_SingleRemove(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-remove-me": {{opType: "remove", value: ""}},
 	}
 
@@ -78,7 +78,7 @@ func TestBuildHeaderMutationFromOps_SingleRemove(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_SingleAppend(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-multi": {{opType: "append", value: "val1"}},
 	}
 
@@ -90,7 +90,7 @@ func TestBuildHeaderMutationFromOps_SingleAppend(t *testing.T) {
 }
 
 func TestAddAppendHeaderOps_ProducesAppendOps(t *testing.T) {
-	headerOps := map[string][]*headerOp{}
+	headerOps := map[string][]headerOp{}
 	addAppendHeaderOps(headerOps, map[string][]string{
 		"X-Header-Add": {"add-appends-values"},
 	})
@@ -112,7 +112,7 @@ func TestAddAppendHeaderOps_ProducesAppendOps(t *testing.T) {
 }
 
 func TestAddAppendHeaderOps_MultipleValuesAndNilNoop(t *testing.T) {
-	headerOps := map[string][]*headerOp{}
+	headerOps := map[string][]headerOp{}
 	// Multiple values for one header → one append op each.
 	addAppendHeaderOps(headerOps, map[string][]string{"X-Multi": {"a", "b"}})
 	require.Len(t, headerOps["x-multi"], 2)
@@ -124,7 +124,7 @@ func TestAddAppendHeaderOps_MultipleValuesAndNilNoop(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_SetThenAppend(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-header": {
 			{opType: "set", value: "initial"},
 			{opType: "append", value: "extra1"},
@@ -145,7 +145,7 @@ func TestBuildHeaderMutationFromOps_SetThenAppend(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_SetAfterSet(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-header": {
 			{opType: "set", value: "first"},
 			{opType: "set", value: "second"},
@@ -161,7 +161,7 @@ func TestBuildHeaderMutationFromOps_SetAfterSet(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_RemoveAfterSet(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-header": {
 			{opType: "set", value: "value"},
 			{opType: "remove", value: ""},
@@ -177,7 +177,7 @@ func TestBuildHeaderMutationFromOps_RemoveAfterSet(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_AppendAfterRemove(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"x-header": {
 			{opType: "set", value: "initial"},
 			{opType: "remove", value: ""},
@@ -194,7 +194,7 @@ func TestBuildHeaderMutationFromOps_AppendAfterRemove(t *testing.T) {
 }
 
 func TestBuildHeaderMutationFromOps_MultipleHeaders(t *testing.T) {
-	ops := map[string][]*headerOp{
+	ops := map[string][]headerOp{
 		"header-a": {{opType: "set", value: "a"}},
 		"header-b": {{opType: "remove", value: ""}},
 		"header-c": {{opType: "append", value: "c1"}, {opType: "append", value: "c2"}},
@@ -543,9 +543,7 @@ func TestTranslateRequestActionsCore_BodyPreservesHeaderPhaseUpstream(t *testing
 	execCtx.upstreamDefinitionPaths = map[string]string{
 		"anthropic-provider": "/anthropic-provider",
 	}
-	execCtx.dynamicMetadata[constants.ExtProcFilterName] = map[string]interface{}{
-		constants.TargetUpstreamNameKey: "anthropic-provider",
-	}
+	execCtx.ensureDynamicMetadataNamespace(constants.ExtProcFilterName)[constants.TargetUpstreamNameKey] = "anthropic-provider"
 
 	result := &executor.RequestExecutionResult{
 		Results: []executor.RequestPolicyResult{{
@@ -1279,7 +1277,7 @@ func TestBuildAnalyticsStruct_KeepsHeadersWhenNotCorrelatedInProcess(t *testing.
 			execCtx := newPolicyExecutionContext(tc.server, "test-route", &registry.PolicyChain{})
 			execCtx.requestID = "req-" + name
 			if tc.loopback {
-				execCtx.analyticsMetadata[analyticsInternalLoopbackKey] = "true"
+				execCtx.setAnalyticsMetadata(analyticsInternalLoopbackKey, "true")
 			}
 			st, err := buildAnalyticsStruct(data, execCtx)
 			require.NoError(t, err)
