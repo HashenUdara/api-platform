@@ -51,11 +51,11 @@ type headerOp struct {
 // Append preserves any existing header values (Envoy APPEND_IF_EXISTS_OR_ADD) — unlike "set",
 // which overwrites. It mirrors how the HeadersToSet path feeds headerOps. A nil/empty map is a
 // no-op, so policies that only set/remove headers are unaffected.
-func addAppendHeaderOps(headerOps map[string][]*headerOp, headersToAppend map[string][]string) {
+func addAppendHeaderOps(headerOps map[string][]headerOp, headersToAppend map[string][]string) {
 	for key, values := range headersToAppend {
-		lk := strings.ToLower(key)
+		lk := utils.ToLowerASCII(key)
 		for _, value := range values {
-			headerOps[lk] = append(headerOps[lk], &headerOp{opType: "append", value: value})
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "append", value: value})
 		}
 	}
 }
@@ -116,7 +116,7 @@ func resolveUpstreamRedirect(execCtx *PolicyExecutionContext, d upstreamRedirect
 // always reflects the request's actual current destination for downstream consumers.
 func applyUpstreamRedirect(
 	execCtx *PolicyExecutionContext,
-	headerOps map[string][]*headerOp,
+	headerOps map[string][]headerOp,
 	localDynamicMetadata map[string]map[string]interface{},
 	pathMutation **string,
 	info policyenginev1.UpstreamInfo,
@@ -125,21 +125,19 @@ func applyUpstreamRedirect(
 ) {
 	extProcNS := constants.ExtProcFilterName
 
-	headerOps[constants.TargetUpstreamHeader] = append(headerOps[constants.TargetUpstreamHeader], &headerOp{
+	headerOps[constants.TargetUpstreamHeader] = append(headerOps[constants.TargetUpstreamHeader], headerOp{
 		opType: "set",
 		value:  info.ClusterName,
 	})
 
-	if execCtx.dynamicMetadata[extProcNS] == nil {
-		execCtx.dynamicMetadata[extProcNS] = make(map[string]interface{})
-	}
+	execNS := execCtx.ensureDynamicMetadataNamespace(extProcNS)
 	if localDynamicMetadata[extProcNS] == nil {
-		localDynamicMetadata[extProcNS] = make(map[string]interface{})
+		localDynamicMetadata[extProcNS] = make(map[string]interface{}, 4)
 	}
 
-	execCtx.dynamicMetadata[extProcNS][constants.TargetUpstreamClusterKey] = info.ClusterName
-	execCtx.dynamicMetadata[extProcNS][constants.TargetUpstreamNameKey] = label
-	execCtx.dynamicMetadata[extProcNS][constants.CurrentUpstreamKey] = info.ToMap()
+	execNS[constants.TargetUpstreamClusterKey] = info.ClusterName
+	execNS[constants.TargetUpstreamNameKey] = label
+	execNS[constants.CurrentUpstreamKey] = info.ToMap()
 
 	localDynamicMetadata[extProcNS]["api_context"] = execCtx.apiContext
 	localDynamicMetadata[extProcNS]["upstream_base_path"] = execCtx.upstreamBasePath
@@ -147,7 +145,7 @@ func applyUpstreamRedirect(
 
 	if basePathKnown {
 		localDynamicMetadata[extProcNS]["target_upstream_base_path"] = info.BasePath
-		execCtx.dynamicMetadata[extProcNS]["target_upstream_base_path"] = info.BasePath
+		execNS["target_upstream_base_path"] = info.BasePath
 
 		// Surface the raw request path as metadata["path"] so Lua rewrites :path once;
 		// guard so an earlier path-changing policy (e.g. request-rewrite) isn't clobbered.
@@ -163,21 +161,19 @@ func applyUpstreamRedirect(
 // for the no-override path, so CurrentUpstreamKey is always present either way.
 func applyDefaultUpstream(
 	execCtx *PolicyExecutionContext,
-	headerOps map[string][]*headerOp,
+	headerOps map[string][]headerOp,
 	localDynamicMetadata map[string]map[string]interface{},
 ) {
 	extProcNS := constants.ExtProcFilterName
 
-	headerOps[constants.TargetUpstreamHeader] = append(headerOps[constants.TargetUpstreamHeader], &headerOp{
+	headerOps[constants.TargetUpstreamHeader] = append(headerOps[constants.TargetUpstreamHeader], headerOp{
 		opType: "set",
 		value:  execCtx.defaultUpstreamCluster,
 	})
 
-	if execCtx.dynamicMetadata[extProcNS] == nil {
-		execCtx.dynamicMetadata[extProcNS] = make(map[string]interface{})
-	}
+	execNS := execCtx.ensureDynamicMetadataNamespace(extProcNS)
 	if localDynamicMetadata[extProcNS] == nil {
-		localDynamicMetadata[extProcNS] = make(map[string]interface{})
+		localDynamicMetadata[extProcNS] = make(map[string]interface{}, 4)
 	}
 
 	localDynamicMetadata[extProcNS]["api_context"] = execCtx.apiContext
@@ -194,7 +190,7 @@ func applyDefaultUpstream(
 			BasePath:    execCtx.upstreamBasePath,
 		}
 	}
-	execCtx.dynamicMetadata[extProcNS][constants.CurrentUpstreamKey] = info.ToMap()
+	execNS[constants.CurrentUpstreamKey] = info.ToMap()
 	localDynamicMetadata[extProcNS][constants.CurrentUpstreamKey] = info.ToMap()
 }
 
@@ -269,7 +265,13 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 	}
 
 	// Build final action by resolving conflicting header operations
-	headerOps := make(map[string][]*headerOp)
+	var headerOps map[string][]headerOp
+	ensureHeaderOps := func() map[string][]headerOp {
+		if headerOps == nil {
+			headerOps = make(map[string][]headerOp)
+		}
+		return headerOps
+	}
 	var finalBodyLength int
 	bodyModified := false
 	var directive upstreamRedirectDirective // Track the last dynamic-routing directive
@@ -303,15 +305,21 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 			if mods, ok := policyResult.Action.(policy.UpstreamRequestModifications); ok {
 				// Collect SetHeader operations (deprecated flat field)
 				for key, value := range mods.HeadersToSet {
-					headerOps[strings.ToLower(key)] = append(headerOps[strings.ToLower(key)], &headerOp{opType: "set", value: value})
+					ops := ensureHeaderOps()
+					lk := utils.ToLowerASCII(key)
+					ops[lk] = append(ops[lk], headerOp{opType: "set", value: value})
 				}
 
 				// Collect AppendHeader operations (preserve existing values)
-				addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+				if len(mods.HeadersToAppend) > 0 {
+					addAppendHeaderOps(ensureHeaderOps(), mods.HeadersToAppend)
+				}
 
 				// Collect RemoveHeader operations (deprecated flat field)
 				for _, key := range mods.HeadersToRemove {
-					headerOps[strings.ToLower(key)] = append(headerOps[strings.ToLower(key)], &headerOp{opType: "remove", value: ""})
+					ops := ensureHeaderOps()
+					lk := utils.ToLowerASCII(key)
+					ops[lk] = append(ops[lk], headerOp{opType: "remove"})
 				}
 
 				// Handle body modifications (last one wins)
@@ -352,14 +360,14 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 					for key, value := range mods.AnalyticsMetadata {
 						out.AnalyticsData[key] = value
 						// Store in execution context for preservation across phases
-						execCtx.analyticsMetadata[key] = value
+						execCtx.setAnalyticsMetadata(key, value)
 					}
 				}
 
 				// Collect dynamic metadata from policies
 				if mods.DynamicMetadata != nil {
 					mergeDynamicMetadata(out.DynamicMetadata, mods.DynamicMetadata)
-					mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+					execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 				}
 
 				dropAction := mods.AnalyticsHeaderFilter
@@ -373,7 +381,7 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 					originalHeaders := execCtx.requestBodyCtx.Headers.GetAll()
 					finalizedHeaders := finalizeAnalyticsHeaders(dropAction, originalHeaders)
 					out.AnalyticsData[analytics.RequestHeadersKey] = finalizedHeaders
-					execCtx.analyticsMetadata[analytics.RequestHeadersKey] = finalizedHeaders
+					execCtx.setAnalyticsMetadata(analytics.RequestHeadersKey, finalizedHeaders)
 				}
 
 				// Handle UpstreamName for dynamic cluster routing (last one wins)
@@ -389,12 +397,12 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 	applied := false
 	if directive.isSet() {
 		if info, label, basePathKnown, ok := resolveUpstreamRedirect(execCtx, directive); ok {
-			applyUpstreamRedirect(execCtx, headerOps, out.DynamicMetadata, &out.Mutations.Path, info, label, basePathKnown)
+			applyUpstreamRedirect(execCtx, ensureHeaderOps(), out.DynamicMetadata, &out.Mutations.Path, info, label, basePathKnown)
 			applied = true
 		}
 	}
 	if !applied && execCtx.defaultUpstreamCluster != "" {
-		applyDefaultUpstream(execCtx, headerOps, out.DynamicMetadata)
+		applyDefaultUpstream(execCtx, ensureHeaderOps(), out.DynamicMetadata)
 	}
 
 	// Always pass api_context and upstream_base_path in dynamic metadata when path rewrite is requested
@@ -448,7 +456,7 @@ func translateRequestActionsCore(result *executor.RequestExecutionResult, execCt
 func recompressModifiedRequestBody(
 	execCtx *PolicyExecutionContext,
 	bodyMutation *extprocv3.BodyMutation,
-	headerOps map[string][]*headerOp,
+	headerOps map[string][]headerOp,
 ) int {
 	mutated, ok := bodyMutation.GetMutation().(*extprocv3.BodyMutation_Body)
 	if !ok {
@@ -463,7 +471,7 @@ func recompressModifiedRequestBody(
 			"error", err,
 		)
 		// Remove Content-Encoding so the upstream does not try to decompress an uncompressed body.
-		headerOps["content-encoding"] = append(headerOps["content-encoding"], &headerOp{opType: "remove", value: ""})
+		headerOps["content-encoding"] = append(headerOps["content-encoding"], headerOp{opType: "remove"})
 		return len(mutated.Body)
 	}
 	mutated.Body = recompressed
@@ -602,11 +610,28 @@ func TranslateRequestHeaderActions(result *executor.RequestHeaderExecutionResult
 		return response, err
 	}
 
-	// Collect header ops, path/method mutations, and analytics from all results
-	headerOps := make(map[string][]*headerOp)
-	analyticsData := make(map[string]any)
-	dynamicMetadata := make(map[string]map[string]interface{})
-	headerMutation := &extprocv3.HeaderMutation{}
+	// Collect header ops, path/method mutations, and analytics from all results lazily.
+	var headerOps map[string][]headerOp
+	ensureHeaderOps := func() map[string][]headerOp {
+		if headerOps == nil {
+			headerOps = make(map[string][]headerOp)
+		}
+		return headerOps
+	}
+	var analyticsData map[string]any
+	ensureAnalyticsData := func() map[string]any {
+		if analyticsData == nil {
+			analyticsData = make(map[string]any)
+		}
+		return analyticsData
+	}
+	var dynamicMetadata map[string]map[string]interface{}
+	ensureDynamicMetadata := func() map[string]map[string]interface{} {
+		if dynamicMetadata == nil {
+			dynamicMetadata = make(map[string]map[string]interface{})
+		}
+		return dynamicMetadata
+	}
 
 	path := execCtx.requestBodyCtx.Path
 	var mutations RequestMutations
@@ -621,11 +646,17 @@ func TranslateRequestHeaderActions(result *executor.RequestHeaderExecutionResult
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			ops := ensureHeaderOps()
+			lk := utils.ToLowerASCII(k)
+			ops[lk] = append(ops[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(ensureHeaderOps(), mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			ops := ensureHeaderOps()
+			lk := utils.ToLowerASCII(k)
+			ops[lk] = append(ops[lk], headerOp{opType: "remove"})
 		}
 		if mods.QueryParametersToAdd != nil {
 			path = utils.AddQueryParametersToPath(path, mods.QueryParametersToAdd)
@@ -645,22 +676,23 @@ func TranslateRequestHeaderActions(result *executor.RequestHeaderExecutionResult
 			mutations.Method = mods.Method
 		}
 		directive.set(mods.UpstreamName)
-		if mods.AnalyticsMetadata != nil {
+		if len(mods.AnalyticsMetadata) > 0 {
+			ad := ensureAnalyticsData()
 			for key, value := range mods.AnalyticsMetadata {
-				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				ad[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
-		if mods.DynamicMetadata != nil {
-			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+		if len(mods.DynamicMetadata) > 0 {
+			mergeDynamicMetadata(ensureDynamicMetadata(), mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		dropAction := mods.AnalyticsHeaderFilter
 		if dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			originalHeaders := execCtx.requestBodyCtx.Headers.GetAll()
 			finalizedHeaders := finalizeAnalyticsHeaders(dropAction, originalHeaders)
-			analyticsData[analytics.RequestHeadersKey] = finalizedHeaders
-			execCtx.analyticsMetadata[analytics.RequestHeadersKey] = finalizedHeaders
+			ensureAnalyticsData()[analytics.RequestHeadersKey] = finalizedHeaders
+			execCtx.setAnalyticsMetadata(analytics.RequestHeadersKey, finalizedHeaders)
 		}
 	}
 
@@ -668,15 +700,18 @@ func TranslateRequestHeaderActions(result *executor.RequestHeaderExecutionResult
 	applied := false
 	if directive.isSet() {
 		if info, label, basePathKnown, ok := resolveUpstreamRedirect(execCtx, directive); ok {
-			applyUpstreamRedirect(execCtx, headerOps, dynamicMetadata, &mutations.Path, info, label, basePathKnown)
+			applyUpstreamRedirect(execCtx, ensureHeaderOps(), ensureDynamicMetadata(), &mutations.Path, info, label, basePathKnown)
 			applied = true
 		}
 	}
 	if !applied && execCtx.defaultUpstreamCluster != "" {
-		applyDefaultUpstream(execCtx, headerOps, dynamicMetadata)
+		applyDefaultUpstream(execCtx, ensureHeaderOps(), ensureDynamicMetadata())
 	}
 
-	mergeHeaderMutations(headerMutation, headerOps)
+	var headerMutation *extprocv3.HeaderMutation
+	if len(headerOps) > 0 {
+		headerMutation = buildHeaderMutationFromOps(headerOps)
+	}
 
 	response := &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -835,7 +870,7 @@ func mergeRequestHeaderAndBodyResults(
 		}
 	}
 
-	headerOps := make(map[string][]*headerOp)
+	headerOps := make(map[string][]headerOp)
 	analyticsData := make(map[string]any)
 	dynamicMetadata := make(map[string]map[string]interface{})
 	headerMutation := &extprocv3.HeaderMutation{}
@@ -857,11 +892,15 @@ func mergeRequestHeaderAndBodyResults(
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "remove"})
 		}
 		if mods.QueryParametersToAdd != nil {
 			path = utils.AddQueryParametersToPath(path, mods.QueryParametersToAdd)
@@ -884,19 +923,19 @@ func mergeRequestHeaderAndBodyResults(
 		if mods.AnalyticsMetadata != nil {
 			for key, value := range mods.AnalyticsMetadata {
 				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
 		if mods.DynamicMetadata != nil {
 			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		dropAction := mods.AnalyticsHeaderFilter
 		if dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			originalHeaders := execCtx.requestBodyCtx.Headers.GetAll()
 			finalizedHeaders := finalizeAnalyticsHeaders(dropAction, originalHeaders)
 			analyticsData[analytics.RequestHeadersKey] = finalizedHeaders
-			execCtx.analyticsMetadata[analytics.RequestHeadersKey] = finalizedHeaders
+			execCtx.setAnalyticsMetadata(analytics.RequestHeadersKey, finalizedHeaders)
 		}
 	}
 
@@ -910,11 +949,15 @@ func mergeRequestHeaderAndBodyResults(
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "remove"})
 		}
 		if mods.Body != nil {
 			bodyMutation = &extprocv3.BodyMutation{
@@ -944,19 +987,19 @@ func mergeRequestHeaderAndBodyResults(
 		if mods.AnalyticsMetadata != nil {
 			for key, value := range mods.AnalyticsMetadata {
 				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
 		if mods.DynamicMetadata != nil {
 			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		dropAction := mods.AnalyticsHeaderFilter
 		if dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			originalHeaders := execCtx.requestBodyCtx.Headers.GetAll()
 			finalizedHeaders := finalizeAnalyticsHeaders(dropAction, originalHeaders)
 			analyticsData[analytics.RequestHeadersKey] = finalizedHeaders
-			execCtx.analyticsMetadata[analytics.RequestHeadersKey] = finalizedHeaders
+			execCtx.setAnalyticsMetadata(analytics.RequestHeadersKey, finalizedHeaders)
 		}
 	}
 
@@ -1018,18 +1061,40 @@ func TranslateResponseHeaderActions(result *executor.ResponseHeaderExecutionResu
 		}
 	}
 
-	// Collect header ops and analytics from all results
-	headerOps := make(map[string][]*headerOp)
-	analyticsData := make(map[string]any)
-	dynamicMetadata := make(map[string]map[string]interface{})
-	headerMutation := &extprocv3.HeaderMutation{}
+	// Collect header ops and analytics from all results lazily.
+	var headerOps map[string][]headerOp
+	ensureHeaderOps := func() map[string][]headerOp {
+		if headerOps == nil {
+			headerOps = make(map[string][]headerOp)
+		}
+		return headerOps
+	}
+	var analyticsData map[string]any
+	ensureAnalyticsData := func() map[string]any {
+		if analyticsData == nil {
+			analyticsData = make(map[string]any, len(execCtx.analyticsMetadata))
+		}
+		return analyticsData
+	}
+	var dynamicMetadata map[string]map[string]interface{}
+	ensureDynamicMetadata := func() map[string]map[string]interface{} {
+		if dynamicMetadata == nil {
+			dynamicMetadata = make(map[string]map[string]interface{}, len(execCtx.dynamicMetadata))
+		}
+		return dynamicMetadata
+	}
 
 	// Seed with request-phase analytics so they are not lost when RequiresResponseBody=false
 	// and TranslateResponseBodyActions (which also seeds from context) is never called.
-	for key, value := range execCtx.analyticsMetadata {
-		analyticsData[key] = value
+	if len(execCtx.analyticsMetadata) > 0 {
+		ad := ensureAnalyticsData()
+		for key, value := range execCtx.analyticsMetadata {
+			ad[key] = value
+		}
 	}
-	mergeDynamicMetadata(dynamicMetadata, execCtx.dynamicMetadata)
+	if len(execCtx.dynamicMetadata) > 0 {
+		mergeDynamicMetadata(ensureDynamicMetadata(), execCtx.dynamicMetadata)
+	}
 
 	var responseHeaderDropAction *policy.DropHeaderAction
 	for _, pr := range result.Results {
@@ -1041,21 +1106,28 @@ func TranslateResponseHeaderActions(result *executor.ResponseHeaderExecutionResu
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			ops := ensureHeaderOps()
+			lk := utils.ToLowerASCII(k)
+			ops[lk] = append(ops[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(ensureHeaderOps(), mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			ops := ensureHeaderOps()
+			lk := utils.ToLowerASCII(k)
+			ops[lk] = append(ops[lk], headerOp{opType: "remove"})
 		}
-		if mods.AnalyticsMetadata != nil {
+		if len(mods.AnalyticsMetadata) > 0 {
+			ad := ensureAnalyticsData()
 			for key, value := range mods.AnalyticsMetadata {
-				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				ad[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
-		if mods.DynamicMetadata != nil {
-			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+		if len(mods.DynamicMetadata) > 0 {
+			mergeDynamicMetadata(ensureDynamicMetadata(), mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		if dropAction := mods.AnalyticsHeaderFilter; dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			responseHeaderDropAction = &dropAction
@@ -1067,11 +1139,14 @@ func TranslateResponseHeaderActions(result *executor.ResponseHeaderExecutionResu
 	if responseHeaderDropAction != nil {
 		originalHeaders := execCtx.responseBodyCtx.ResponseHeaders.GetAll()
 		finalizedHeaders := finalizeAnalyticsHeaders(*responseHeaderDropAction, originalHeaders)
-		analyticsData[analytics.ResponseHeadersKey] = finalizedHeaders
-		execCtx.analyticsMetadata[analytics.ResponseHeadersKey] = finalizedHeaders
+		ensureAnalyticsData()[analytics.ResponseHeadersKey] = finalizedHeaders
+		execCtx.setAnalyticsMetadata(analytics.ResponseHeadersKey, finalizedHeaders)
 	}
 
-	mergeHeaderMutations(headerMutation, headerOps)
+	var headerMutation *extprocv3.HeaderMutation
+	if len(headerOps) > 0 {
+		headerMutation = buildHeaderMutationFromOps(headerOps)
+	}
 
 	response := &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_ResponseHeaders{
@@ -1120,7 +1195,7 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 		}
 	}
 
-	headerOps := make(map[string][]*headerOp)
+	headerOps := make(map[string][]headerOp)
 	analyticsData := make(map[string]any)
 	dynamicMetadata := make(map[string]map[string]interface{})
 	headerMutation := &extprocv3.HeaderMutation{}
@@ -1146,21 +1221,25 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "remove"})
 		}
 		if mods.AnalyticsMetadata != nil {
 			for key, value := range mods.AnalyticsMetadata {
 				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
 		if mods.DynamicMetadata != nil {
 			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		if dropAction := mods.AnalyticsHeaderFilter; dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			responseHeaderDropAction = &dropAction
@@ -1177,11 +1256,15 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 			continue
 		}
 		for k, v := range mods.HeadersToSet {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "set", value: v})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "set", value: v})
 		}
-		addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		if len(mods.HeadersToAppend) > 0 {
+			addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+		}
 		for _, k := range mods.HeadersToRemove {
-			headerOps[strings.ToLower(k)] = append(headerOps[strings.ToLower(k)], &headerOp{opType: "remove", value: ""})
+			lk := utils.ToLowerASCII(k)
+			headerOps[lk] = append(headerOps[lk], headerOp{opType: "remove"})
 		}
 		if mods.Body != nil {
 			bodyMutation = &extprocv3.BodyMutation{
@@ -1191,17 +1274,17 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 			bodyModified = true
 		}
 		if mods.StatusCode != nil {
-			headerOps[":status"] = append(headerOps[":status"], &headerOp{opType: "set", value: fmt.Sprintf("%d", *mods.StatusCode)})
+			headerOps[":status"] = append(headerOps[":status"], headerOp{opType: "set", value: fmt.Sprintf("%d", *mods.StatusCode)})
 		}
 		if mods.AnalyticsMetadata != nil {
 			for key, value := range mods.AnalyticsMetadata {
 				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 		}
 		if mods.DynamicMetadata != nil {
 			mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 		}
 		if dropAction := mods.AnalyticsHeaderFilter; dropAction.Action != "" || len(dropAction.Headers) > 0 {
 			responseHeaderDropAction = &dropAction
@@ -1214,7 +1297,7 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 		originalHeaders := execCtx.responseBodyCtx.ResponseHeaders.GetAll()
 		finalizedHeaders := finalizeAnalyticsHeaders(*responseHeaderDropAction, originalHeaders)
 		analyticsData[analytics.ResponseHeadersKey] = finalizedHeaders
-		execCtx.analyticsMetadata[analytics.ResponseHeadersKey] = finalizedHeaders
+		execCtx.setAnalyticsMetadata(analytics.ResponseHeadersKey, finalizedHeaders)
 	}
 
 	// Re-compress body if a policy modified it and the original response was compressed.
@@ -1226,7 +1309,7 @@ func TranslateResponseHeaderActionsWithBodyMerge(
 				"encoding", execCtx.responseContentEncoding,
 				"error", err,
 			)
-			headerOps["content-encoding"] = append(headerOps["content-encoding"], &headerOp{opType: "remove", value: ""})
+			headerOps["content-encoding"] = append(headerOps["content-encoding"], headerOp{opType: "remove"})
 			finalBodyLength = len(originalBody)
 		} else {
 			bodyMutation.Mutation.(*extprocv3.BodyMutation_Body).Body = recompressed
@@ -1364,7 +1447,7 @@ func translateResponseActionsCore(result *executor.ResponseExecutionResult, exec
 	}
 
 	// Build final action by resolving conflicting header operations
-	headerOps := make(map[string][]*headerOp)
+	headerOps := make(map[string][]headerOp)
 	analyticsData = make(map[string]any)
 	dynamicMetadata = make(map[string]map[string]interface{})
 	headerMutation = &extprocv3.HeaderMutation{}
@@ -1389,15 +1472,19 @@ func translateResponseActionsCore(result *executor.ResponseExecutionResult, exec
 			if mods, ok := policyResult.Action.(policy.DownstreamResponseModifications); ok {
 				// Collect SetHeader operations (deprecated flat field)
 				for key, value := range mods.HeadersToSet {
-					headerOps[strings.ToLower(key)] = append(headerOps[strings.ToLower(key)], &headerOp{opType: "set", value: value})
+					lk := utils.ToLowerASCII(key)
+					headerOps[lk] = append(headerOps[lk], headerOp{opType: "set", value: value})
 				}
 
 				// Collect AppendHeader operations (preserve existing values)
-				addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+				if len(mods.HeadersToAppend) > 0 {
+					addAppendHeaderOps(headerOps, mods.HeadersToAppend)
+				}
 
 				// Collect RemoveHeader operations (deprecated flat field)
 				for _, key := range mods.HeadersToRemove {
-					headerOps[strings.ToLower(key)] = append(headerOps[strings.ToLower(key)], &headerOp{opType: "remove", value: ""})
+					lk := utils.ToLowerASCII(key)
+					headerOps[lk] = append(headerOps[lk], headerOp{opType: "remove"})
 				}
 
 				// Handle body modifications (last one wins)
@@ -1413,7 +1500,7 @@ func translateResponseActionsCore(result *executor.ResponseExecutionResult, exec
 
 				// Handle status code modification via :status pseudo-header (last one wins)
 				if mods.StatusCode != nil {
-					headerOps[":status"] = append(headerOps[":status"], &headerOp{opType: "set", value: fmt.Sprintf("%d", *mods.StatusCode)})
+					headerOps[":status"] = append(headerOps[":status"], headerOp{opType: "set", value: fmt.Sprintf("%d", *mods.StatusCode)})
 				}
 
 				// Collect analytics metadata from policies
@@ -1426,7 +1513,7 @@ func translateResponseActionsCore(result *executor.ResponseExecutionResult, exec
 				// Collect dynamic metadata from policies
 				if mods.DynamicMetadata != nil {
 					mergeDynamicMetadata(dynamicMetadata, mods.DynamicMetadata)
-					mergeDynamicMetadata(execCtx.dynamicMetadata, mods.DynamicMetadata)
+					execCtx.mergeDynamicMetadata(mods.DynamicMetadata)
 				}
 
 				if dropAction := mods.AnalyticsHeaderFilter; dropAction.Action != "" || len(dropAction.Headers) > 0 {
@@ -1464,7 +1551,7 @@ func translateResponseActionsCore(result *executor.ResponseExecutionResult, exec
 				"error", err,
 			)
 			// Remove Content-Encoding so the client does not try to decompress an uncompressed body.
-			headerOps["content-encoding"] = append(headerOps["content-encoding"], &headerOp{opType: "remove", value: ""})
+			headerOps["content-encoding"] = append(headerOps["content-encoding"], headerOp{opType: "remove"})
 			finalBodyLength = len(originalBody)
 		} else {
 			bodyMutation.Mutation.(*extprocv3.BodyMutation_Body).Body = recompressed
@@ -1502,13 +1589,13 @@ func finalizeAnalyticsHeaders(dropAction policy.DropHeaderAction, originalHeader
 	// Create a map of specified headers (normalized to lowercase) for quick lookup
 	specifiedHeaders := make(map[string]bool)
 	for _, header := range dropAction.Headers {
-		specifiedHeaders[strings.ToLower(header)] = true
+		specifiedHeaders[utils.ToLowerASCII(header)] = true
 	}
 	switch dropAction.Action {
 	case "allow":
 		// Allow mode: only include headers that are in the specified list AND exist in original headers
 		for headerName, headerValues := range originalHeaders {
-			normalizedName := strings.ToLower(headerName)
+			normalizedName := utils.ToLowerASCII(headerName)
 			if specifiedHeaders[normalizedName] {
 				// Include this header in the finalized headers
 				finalizedHeaders[headerName] = headerValues
@@ -1521,7 +1608,7 @@ func finalizeAnalyticsHeaders(dropAction policy.DropHeaderAction, originalHeader
 	case "deny":
 		// Deny mode: include all headers except those in the specified list
 		for headerName, headerValues := range originalHeaders {
-			normalizedName := strings.ToLower(headerName)
+			normalizedName := utils.ToLowerASCII(headerName)
 			if !specifiedHeaders[normalizedName] {
 				// Include this header (it's not in the deny list)
 				finalizedHeaders[headerName] = headerValues
@@ -1622,25 +1709,31 @@ type RequestMutations struct {
 
 // buildDynamicMetadata creates the dynamic metadata structure for analytics and request mutations
 func buildDynamicMetadata(analyticsStruct *structpb.Struct, mutations *RequestMutations, extra map[string]map[string]interface{}) *structpb.Struct {
-	namespaces := make(map[string]*structpb.Struct)
+	hasBase := analyticsStruct != nil || (mutations != nil && (mutations.Path != nil || mutations.Method != nil || mutations.Host != nil))
+	if !hasBase && len(extra) == 0 {
+		return nil
+	}
+	namespaces := make(map[string]*structpb.Struct, len(extra)+1)
 
-	baseFields := make(map[string]*structpb.Value)
-	if analyticsStruct != nil {
-		baseFields["analytics_data"] = structpb.NewStructValue(analyticsStruct)
-	}
-	if mutations != nil {
-		if mutations.Path != nil {
-			baseFields["path"] = structpb.NewStringValue(*mutations.Path)
+	if hasBase {
+		baseFields := make(map[string]*structpb.Value, 4)
+		if analyticsStruct != nil {
+			baseFields["analytics_data"] = structpb.NewStructValue(analyticsStruct)
 		}
-		if mutations.Method != nil {
-			baseFields["method"] = structpb.NewStringValue(*mutations.Method)
+		if mutations != nil {
+			if mutations.Path != nil {
+				baseFields["path"] = structpb.NewStringValue(*mutations.Path)
+			}
+			if mutations.Method != nil {
+				baseFields["method"] = structpb.NewStringValue(*mutations.Method)
+			}
+			if mutations.Host != nil {
+				baseFields["host"] = structpb.NewStringValue(*mutations.Host)
+			}
 		}
-		if mutations.Host != nil {
-			baseFields["host"] = structpb.NewStringValue(*mutations.Host)
+		if len(baseFields) > 0 {
+			namespaces[constants.ExtProcFilterName] = &structpb.Struct{Fields: baseFields}
 		}
-	}
-	if len(baseFields) > 0 {
-		namespaces[constants.ExtProcFilterName] = &structpb.Struct{Fields: baseFields}
 	}
 
 	for namespace, metadata := range extra {
@@ -1758,10 +1851,10 @@ func TranslateStreamingRequestChunkAction(ctx context.Context, result *executor.
 		if fwd, ok := pr.Action.(policy.ForwardRequestChunk); ok {
 			for key, value := range fwd.AnalyticsMetadata {
 				analyticsData[key] = value
-				execCtx.analyticsMetadata[key] = value
+				execCtx.setAnalyticsMetadata(key, value)
 			}
 			mergeDynamicMetadata(dynamicMetadata, fwd.DynamicMetadata)
-			mergeDynamicMetadata(execCtx.dynamicMetadata, fwd.DynamicMetadata)
+			execCtx.mergeDynamicMetadata(fwd.DynamicMetadata)
 		}
 	}
 
@@ -1885,10 +1978,10 @@ func TranslateStreamingResponseChunkAction(ctx context.Context, result *executor
 		}
 		for key, value := range am {
 			analyticsData[key] = value
-			execCtx.analyticsMetadata[key] = value
+			execCtx.setAnalyticsMetadata(key, value)
 		}
 		mergeDynamicMetadata(dynamicMetadata, dm)
-		mergeDynamicMetadata(execCtx.dynamicMetadata, dm)
+		execCtx.mergeDynamicMetadata(dm)
 	}
 
 	resp := &extprocv3.ProcessingResponse{
@@ -1928,8 +2021,11 @@ func TranslateStreamingResponseChunkAction(ctx context.Context, result *executor
 // - If last operation is Remove: only send Remove
 // - If last operation is Set: only send that Set
 // - If last operation is Append: send last Set (if any) + all subsequent Appends
-func buildHeaderMutationFromOps(headerOps map[string][]*headerOp) *extprocv3.HeaderMutation {
+func buildHeaderMutationFromOps(headerOps map[string][]headerOp) *extprocv3.HeaderMutation {
 	headerMutation := &extprocv3.HeaderMutation{}
+	if len(headerOps) == 0 {
+		return headerMutation
+	}
 
 	for key, ops := range headerOps {
 		if len(ops) == 0 {
@@ -2011,7 +2107,10 @@ func buildHeaderMutationFromOps(headerOps map[string][]*headerOp) *extprocv3.Hea
 }
 
 // mergeHeaderMutations builds HeaderMutation from operations and merges with existing mutations
-func mergeHeaderMutations(headerMutation *extprocv3.HeaderMutation, headerOps map[string][]*headerOp) {
+func mergeHeaderMutations(headerMutation *extprocv3.HeaderMutation, headerOps map[string][]headerOp) {
+	if len(headerOps) == 0 {
+		return
+	}
 	opsMutation := buildHeaderMutationFromOps(headerOps)
 
 	// Merge SetHeaders from ops-based mutation
@@ -2038,7 +2137,7 @@ func buildHeaderValueOptions(headers map[string]string) *extprocv3.HeaderMutatio
 	for key, value := range headers {
 		mutation.SetHeaders = append(mutation.SetHeaders, &corev3.HeaderValueOption{
 			Header: &corev3.HeaderValue{
-				Key:      strings.ToLower(key),
+				Key:      utils.ToLowerASCII(key),
 				RawValue: []byte(value),
 			},
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,

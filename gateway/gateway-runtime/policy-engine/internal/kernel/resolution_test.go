@@ -1345,7 +1345,7 @@ func TestRecompressModifiedRequestBody_RoundTripsPerEncoding(t *testing.T) {
 			ec.requestContentEncoding = encoding
 
 			mutation := &extprocv3.BodyMutation{Mutation: &extprocv3.BodyMutation_Body{Body: plain}}
-			headerOps := map[string][]*headerOp{}
+			headerOps := map[string][]headerOp{}
 
 			length := recompressModifiedRequestBody(ec, mutation, headerOps)
 
@@ -1369,7 +1369,7 @@ func TestRecompressModifiedRequestBody_RoundTripsPerEncoding(t *testing.T) {
 		ec.requestContentEncoding = "exotic-codec"
 
 		mutation := &extprocv3.BodyMutation{Mutation: &extprocv3.BodyMutation_Body{Body: plain}}
-		headerOps := map[string][]*headerOp{}
+		headerOps := map[string][]headerOp{}
 
 		length := recompressModifiedRequestBody(ec, mutation, headerOps)
 
@@ -1393,7 +1393,7 @@ func TestRecompressModifiedRequestBody_IgnoresStreamedMutation(t *testing.T) {
 	mutation := &extprocv3.BodyMutation{
 		Mutation: &extprocv3.BodyMutation_StreamedResponse{StreamedResponse: &extprocv3.StreamedBodyResponse{}},
 	}
-	assert.Zero(t, recompressModifiedRequestBody(ec, mutation, map[string][]*headerOp{}))
+	assert.Zero(t, recompressModifiedRequestBody(ec, mutation, map[string][]headerOp{}))
 }
 
 // ─── Analytics on a deferred short-circuit ───────────────────────────────────
@@ -1487,7 +1487,7 @@ func TestDeferredBinding_HeaderShortCircuitKeepsEarlierAnalytics(t *testing.T) {
 	ec.buildRequestContexts(&extprocv3.HttpHeaders{
 		Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":method", RawValue: []byte("POST")}}},
 	}, RouteMetadata{RouteName: "POST|/rpc|example.com"})
-	ec.analyticsMetadata["collected_at"] = "request_headers"
+	ec.setAnalyticsMetadata("collected_at", "request_headers")
 
 	headerResult := &executor.RequestHeaderExecutionResult{
 		ShortCircuited: true,
