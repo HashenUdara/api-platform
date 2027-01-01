@@ -71,6 +71,7 @@ func TestTryOffloadStaticRequestRewritePolicies_QueryAdd(t *testing.T) {
 				Name:    "request-rewrite",
 				Version: "v1.1.0",
 				Params: map[string]interface{}{
+					"attachedTo": "route",
 					"queryRewrite": map[string]interface{}{
 						"rules": []interface{}{
 							map[string]interface{}{"action": "Add", "name": "source", "value": "gw"},

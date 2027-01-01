@@ -101,7 +101,7 @@ func parseStaticRequestRewritePolicy(params map[string]interface{}) (parsedStati
 	// Fail closed on unknown top-level parameters so new semantics stay in ext_proc.
 	for k := range params {
 		switch k {
-		case "match", "pathRewrite", "queryRewrite", "methodRewrite":
+		case "attachedTo", "match", "pathRewrite", "queryRewrite", "methodRewrite":
 		default:
 			return out, false
 		}
