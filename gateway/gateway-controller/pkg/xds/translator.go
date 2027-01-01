@@ -588,6 +588,8 @@ func (t *Translator) createRouteFromRDC(routeKey string, rdcRoute *models.Route,
 		}
 	} else if t.tryOffloadStaticHeaderPolicies(r, routeKey, rdcRoute, rdc, t.canBypassAnalyticsOnlyRestRoute()) {
 		// Offloaded statically to Envoy; ext_proc and Lua disabled and default cluster pinned.
+	} else if t.tryOffloadStaticRequestRewritePolicies(r, routeKey, rdcRoute, rdc, t.canBypassAnalyticsOnlyRestRoute()) {
+		// Offloaded statically to Envoy LuaPerRoute; ext_proc disabled and default cluster pinned.
 	} else if !routeNeedsLuaFilter(routeKey, rdcRoute, rdc) {
 		if err := disableLuaFilter(r); err != nil {
 			// Fail closed: keep Lua in the path rather than drop the route.

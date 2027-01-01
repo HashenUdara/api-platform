@@ -151,12 +151,17 @@ func (c *ChainExecutor) ExecuteRequestHeaderPolicies(
 
 		// Apply header mutations to reqCtx so subsequent policies and CEL conditions see the mutated state
 		if mod, ok := action.(policy.UpstreamRequestHeaderModifications); ok {
-			internalHeaders := reqCtx.Headers.UnsafeInternalValues()
-			for k, v := range mod.HeadersToSet {
-				internalHeaders[utils.ToLowerASCII(k)] = []string{v}
-			}
-			for _, k := range mod.HeadersToRemove {
-				delete(internalHeaders, utils.ToLowerASCII(k))
+			if len(mod.HeadersToSet) > 0 || len(mod.HeadersToRemove) > 0 {
+				if reqCtx.Downstream != nil && reqCtx.Downstream.Request != nil && reqCtx.Headers == reqCtx.Downstream.Request.Headers {
+					reqCtx.Headers = cloneHeadersCOW(reqCtx.Headers)
+				}
+				internalHeaders := reqCtx.Headers.UnsafeInternalValues()
+				for k, v := range mod.HeadersToSet {
+					internalHeaders[utils.ToLowerASCII(k)] = []string{v}
+				}
+				for _, k := range mod.HeadersToRemove {
+					delete(internalHeaders, utils.ToLowerASCII(k))
+				}
 			}
 			if mod.Path != nil {
 				reqCtx.Path = *mod.Path
@@ -467,12 +472,17 @@ func (c *ChainExecutor) ExecuteResponseHeaderPolicies(
 
 		// Apply header mutations to respCtx so subsequent policies and CEL conditions see the mutated state
 		if mod, ok := action.(policy.DownstreamResponseHeaderModifications); ok {
-			internalHeaders := respCtx.ResponseHeaders.UnsafeInternalValues()
-			for k, v := range mod.HeadersToSet {
-				internalHeaders[utils.ToLowerASCII(k)] = []string{v}
-			}
-			for _, k := range mod.HeadersToRemove {
-				delete(internalHeaders, utils.ToLowerASCII(k))
+			if len(mod.HeadersToSet) > 0 || len(mod.HeadersToRemove) > 0 {
+				if respCtx.Upstream != nil && respCtx.Upstream.Response != nil && respCtx.ResponseHeaders == respCtx.Upstream.Response.Headers {
+					respCtx.ResponseHeaders = cloneHeadersCOW(respCtx.ResponseHeaders)
+				}
+				internalHeaders := respCtx.ResponseHeaders.UnsafeInternalValues()
+				for k, v := range mod.HeadersToSet {
+					internalHeaders[utils.ToLowerASCII(k)] = []string{v}
+				}
+				for _, k := range mod.HeadersToRemove {
+					delete(internalHeaders, utils.ToLowerASCII(k))
+				}
 			}
 		}
 
@@ -1123,17 +1133,51 @@ func guardrailName(fault *policy.FaultDetails, analytics map[string]any) string 
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+func cloneHeadersCOW(h *policy.Headers) *policy.Headers {
+	if h == nil {
+		return nil
+	}
+	src := h.UnsafeInternalValues()
+	cloned := policy.NewHeaders(nil)
+	dst := cloned.UnsafeInternalValues()
+	totalSingles := 0
+	for _, vals := range src {
+		if len(vals) == 1 {
+			totalSingles++
+		}
+	}
+	var singles []string
+	if totalSingles > 0 {
+		singles = make([]string, totalSingles)
+	}
+	idx := 0
+	for k, vals := range src {
+		switch len(vals) {
+		case 0:
+			dst[k] = nil
+		case 1:
+			singles[idx] = vals[0]
+			dst[k] = singles[idx : idx+1 : idx+1]
+			idx++
+		default:
+			cp := make([]string, len(vals))
+			copy(cp, vals)
+			dst[k] = cp
+		}
+	}
+	return cloned
+}
+
 // applyRequestModifications applies request modifications to context
 func applyRequestModifications(ctx *policy.RequestContext, mods *policy.UpstreamRequestModifications) {
-	headers := ctx.Headers.UnsafeInternalValues()
-
-	if mods.HeadersToSet != nil {
+	if len(mods.HeadersToSet) > 0 || len(mods.HeadersToRemove) > 0 {
+		if ctx.Downstream != nil && ctx.Downstream.Request != nil && ctx.Headers == ctx.Downstream.Request.Headers {
+			ctx.Headers = cloneHeadersCOW(ctx.Headers)
+		}
+		headers := ctx.Headers.UnsafeInternalValues()
 		for key, value := range mods.HeadersToSet {
 			headers[key] = []string{value}
 		}
-	}
-
-	if mods.HeadersToRemove != nil {
 		for _, key := range mods.HeadersToRemove {
 			delete(headers, key)
 		}
@@ -1166,15 +1210,14 @@ func applyRequestModifications(ctx *policy.RequestContext, mods *policy.Upstream
 
 // applyResponseModifications applies response modifications to context
 func applyResponseModifications(ctx *policy.ResponseContext, mods *policy.DownstreamResponseModifications) {
-	headers := ctx.ResponseHeaders.UnsafeInternalValues()
-
-	if mods.HeadersToSet != nil {
+	if len(mods.HeadersToSet) > 0 || len(mods.HeadersToRemove) > 0 {
+		if ctx.Upstream != nil && ctx.Upstream.Response != nil && ctx.ResponseHeaders == ctx.Upstream.Response.Headers {
+			ctx.ResponseHeaders = cloneHeadersCOW(ctx.ResponseHeaders)
+		}
+		headers := ctx.ResponseHeaders.UnsafeInternalValues()
 		for key, value := range mods.HeadersToSet {
 			headers[key] = []string{value}
 		}
-	}
-
-	if mods.HeadersToRemove != nil {
 		for _, key := range mods.HeadersToRemove {
 			delete(headers, key)
 		}
@@ -1247,8 +1290,8 @@ func recordPolicyExecutionMetrics(name, version, api, route string, action any, 
 	if !metrics.IsEnabled() {
 		return
 	}
-	metrics.PolicyExecutionsTotal.WithLabelValues(name, version, api, route, executionStatus(action)).Inc()
-	metrics.PolicyDurationSeconds.WithLabelValues(name, version, api, route).Observe(duration.Seconds())
+	metrics.IncPolicyExecutions(name, version, api, route, executionStatus(action))
+	metrics.ObservePolicyDuration(name, version, api, route, duration.Seconds())
 }
 
 func executionStatus(action any) string {

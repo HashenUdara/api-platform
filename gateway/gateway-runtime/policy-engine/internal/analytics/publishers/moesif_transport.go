@@ -53,7 +53,7 @@ var (
 	}
 	moesifGzipPool = sync.Pool{
 		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
 			return w
 		},
 	}

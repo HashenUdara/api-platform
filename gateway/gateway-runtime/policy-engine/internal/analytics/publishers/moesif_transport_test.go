@@ -216,8 +216,10 @@ func TestMoesifBatchClient_ConcurrentQueueAndFlush(t *testing.T) {
 }
 
 func BenchmarkMoesifBatchClient_SendBatch(b *testing.B) {
+	var lastWireBytes atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		n, _ := io.Copy(io.Discard, r.Body)
+		lastWireBytes.Store(n)
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer srv.Close()
@@ -227,7 +229,10 @@ func BenchmarkMoesifBatchClient_SendBatch(b *testing.B) {
 		batch[i] = makeSampleMoesifEvent("/perf-test/1.0.0/chat/completions/headers")
 	}
 
-	b.Run("pooled", func(b *testing.B) {
+	b.Run("pooled_BestSpeed", func(b *testing.B) {
+		origPool := moesifGzipPool
+		moesifGzipPool = sync.Pool{New: func() any { w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed); return w }}
+		defer func() { moesifGzipPool = origPool }()
 		c := newMoesifBatchClient("app", srv.URL, 16, 100, 60)
 		defer c.Close()
 		b.ReportAllocs()
@@ -235,6 +240,21 @@ func BenchmarkMoesifBatchClient_SendBatch(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			c.sendBatch(batch)
 		}
+		b.ReportMetric(float64(lastWireBytes.Load()), "wire_B/batch")
+	})
+
+	b.Run("pooled_DefaultCompression", func(b *testing.B) {
+		origPool := moesifGzipPool
+		moesifGzipPool = sync.Pool{New: func() any { w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression); return w }}
+		defer func() { moesifGzipPool = origPool }()
+		c := newMoesifBatchClient("app", srv.URL, 16, 100, 60)
+		defer c.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			c.sendBatch(batch)
+		}
+		b.ReportMetric(float64(lastWireBytes.Load()), "wire_B/batch")
 	})
 
 	b.Run("moesifapi_sdk", func(b *testing.B) {
@@ -250,5 +270,6 @@ func BenchmarkMoesifBatchClient_SendBatch(b *testing.B) {
 			}
 			api.(*moesifapi.Client).SendDataToMoesif(raw, "/v1/events/batch")
 		}
+		b.ReportMetric(float64(lastWireBytes.Load()), "wire_B/batch")
 	})
 }
