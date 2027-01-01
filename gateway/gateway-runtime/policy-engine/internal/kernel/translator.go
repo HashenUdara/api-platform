@@ -2027,34 +2027,21 @@ func buildHeaderMutationFromOps(headerOps map[string][]headerOp) *extprocv3.Head
 		return headerMutation
 	}
 
-	for key, ops := range headerOps {
+	// Count exact output sizes so HeaderValueOption and HeaderValue structs are
+	// allocated in two contiguous slabs instead of 2*N separate heap objects.
+	setCount := 0
+	remCount := 0
+	for _, ops := range headerOps {
 		if len(ops) == 0 {
 			continue
 		}
-
-		// Check the last operation for this header
 		lastOp := ops[len(ops)-1]
-
-		if lastOp.opType == "remove" {
-			// If last operation is remove, only send remove (ignore all previous operations)
-			if headerMutation.RemoveHeaders == nil {
-				headerMutation.RemoveHeaders = make([]string, 0)
-			}
-			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, key)
-		} else if lastOp.opType == "set" {
-			// If last operation is set, only send that set (ignore all previous operations)
-			if headerMutation.SetHeaders == nil {
-				headerMutation.SetHeaders = make([]*corev3.HeaderValueOption, 0)
-			}
-			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
-				Header: &corev3.HeaderValue{
-					Key:      key,
-					RawValue: []byte(lastOp.value),
-				},
-				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-			})
-		} else if lastOp.opType == "append" {
-			// If last operation is append, find the last set or remove
+		switch lastOp.opType {
+		case "remove":
+			remCount++
+		case "set":
+			setCount++
+		case "append":
 			lastBreakIdx := -1
 			lastBreakType := ""
 			for i := len(ops) - 1; i >= 0; i-- {
@@ -2064,40 +2051,75 @@ func buildHeaderMutationFromOps(headerOps map[string][]headerOp) *extprocv3.Head
 					break
 				}
 			}
-
-			if headerMutation.SetHeaders == nil {
-				headerMutation.SetHeaders = make([]*corev3.HeaderValueOption, 0)
-			}
-
-			// If last break is a Set, send it with OVERWRITE
 			if lastBreakType == "set" {
-				headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
-					Header: &corev3.HeaderValue{
-						Key:      key,
-						RawValue: []byte(ops[lastBreakIdx].value),
-					},
-					AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-				})
+				setCount++
 			}
-			// If last break is a Remove, we discard it (don't send Remove)
-
-			// Send all appends after the last break (or all appends if no break found)
-			startIdx := lastBreakIdx + 1
-			for i := startIdx; i < len(ops); i++ {
+			for i := lastBreakIdx + 1; i < len(ops); i++ {
 				if ops[i].opType == "append" {
-					headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
-						Header: &corev3.HeaderValue{
-							Key:      key,
-							RawValue: []byte(ops[i].value),
-						},
-						AppendAction: corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD,
-						// Envoy's ext_proc (through at least v1.38) ignores append_action and
-						// only honors the deprecated `append` BoolValue when applying
-						// set_headers mutations (mutation_utils.cc uses
-						// PROTOBUF_GET_WRAPPED_OR_DEFAULT(sh, append, false)). Without this,
-						// appends are applied as setCopy (overwrite).
-						Append: wrapperspb.Bool(true),
-					})
+					setCount++
+				}
+			}
+		}
+	}
+
+	var (
+		opts   []corev3.HeaderValueOption
+		hdrs   []corev3.HeaderValue
+		optIdx int
+	)
+	if setCount > 0 {
+		opts = make([]corev3.HeaderValueOption, setCount)
+		hdrs = make([]corev3.HeaderValue, setCount)
+		headerMutation.SetHeaders = make([]*corev3.HeaderValueOption, 0, setCount)
+	}
+	if remCount > 0 {
+		headerMutation.RemoveHeaders = make([]string, 0, remCount)
+	}
+
+	appendOpt := func(key, value string, action corev3.HeaderValueOption_HeaderAppendAction, legacyAppend bool) {
+		hdr := &hdrs[optIdx]
+		hdr.Key = key
+		hdr.RawValue = []byte(value)
+		opt := &opts[optIdx]
+		opt.Header = hdr
+		opt.AppendAction = action
+		if legacyAppend {
+			opt.Append = wrapperspb.Bool(true)
+		}
+		headerMutation.SetHeaders = append(headerMutation.SetHeaders, opt)
+		optIdx++
+	}
+
+	for key, ops := range headerOps {
+		if len(ops) == 0 {
+			continue
+		}
+		lastOp := ops[len(ops)-1]
+		if lastOp.opType == "remove" {
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, key)
+		} else if lastOp.opType == "set" {
+			appendOpt(key, lastOp.value, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, false)
+		} else if lastOp.opType == "append" {
+			lastBreakIdx := -1
+			lastBreakType := ""
+			for i := len(ops) - 1; i >= 0; i-- {
+				if ops[i].opType == "set" || ops[i].opType == "remove" {
+					lastBreakIdx = i
+					lastBreakType = ops[i].opType
+					break
+				}
+			}
+			if lastBreakType == "set" {
+				appendOpt(key, ops[lastBreakIdx].value, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, false)
+			}
+			for i := lastBreakIdx + 1; i < len(ops); i++ {
+				if ops[i].opType == "append" {
+					// Envoy's ext_proc (through at least v1.38) ignores append_action and
+					// only honors the deprecated `append` BoolValue when applying
+					// set_headers mutations (mutation_utils.cc uses
+					// PROTOBUF_GET_WRAPPED_OR_DEFAULT(sh, append, false)). Without this,
+					// appends are applied as setCopy (overwrite).
+					appendOpt(key, ops[i].value, corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD, true)
 				}
 			}
 		}
