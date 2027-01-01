@@ -502,7 +502,11 @@ func TestCreateRouteFromRDC_AnalyticsOnlyRestBypass(t *testing.T) {
 				}
 			} else {
 				assert.NotContains(t, r.GetTypedPerFilterConfig(), constants.ExtProcFilterName)
-				assert.NotContains(t, r.GetTypedPerFilterConfig(), constants.LuaFilterName)
+				if !routeNeedsLuaFilter(routeKey, rt, rdc) {
+					assertFilterDisabledOnRoute(t, r, constants.LuaFilterName)
+				} else {
+					assert.NotContains(t, r.GetTypedPerFilterConfig(), constants.LuaFilterName)
+				}
 			}
 		})
 	}
