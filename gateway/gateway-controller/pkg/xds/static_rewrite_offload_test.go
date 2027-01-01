@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
-	extproc "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	luav3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/lua/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,7 +86,7 @@ func TestTryOffloadStaticRequestRewritePolicies_QueryAdd(t *testing.T) {
 
 	extAny := r.TypedPerFilterConfig[constants.ExtProcFilterName]
 	require.NotNil(t, extAny)
-	var extCfg extproc.ExtProcPerRoute
+	var extCfg route.FilterConfig
 	require.NoError(t, extAny.UnmarshalTo(&extCfg))
 	assert.True(t, extCfg.GetDisabled())
 
