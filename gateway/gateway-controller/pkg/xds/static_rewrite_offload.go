@@ -428,12 +428,19 @@ func (t *Translator) tryOffloadStaticRequestRewritePolicies(
 	if rdcRoute.Upstream.UseClusterHeader && rdcRoute.Upstream.DefaultCluster == "" {
 		return false
 	}
-	if isStaticHandleUpstreamFaultsEnabledForRewrite(t.config) {
-		return false
+	if t.config != nil {
+		if t.config.TracingConfig.Enabled || isStaticHandleUpstreamFaultsEnabledForRewrite(t.config) {
+			return false
+		}
 	}
-	chain, ok := rdc.PolicyChains[routeKey]
+	chain, ok := rdc.PolicyChains[rdc.EffectiveCanonicalChainKey(routeKey, rdcRoute)]
 	if !ok || chain == nil || len(chain.Policies) == 0 {
 		return false
+	}
+	for _, p := range chain.FaultPolicies {
+		if !allowAnalyticsOnly || !isStaticAnalyticsOnlyPolicy(p) {
+			return false
+		}
 	}
 
 	var rules []staticQueryRule
